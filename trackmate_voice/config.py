@@ -28,7 +28,7 @@ def _read_secret(env_var: str, file_env_var: str, default_path: str) -> str:
 class VoiceConfig:
     gemini_api_key: str
     gemini_model: str = 'gemini-4-live'
-    voice_name: str = 'Puck'
+    voice_name: str = 'Leda'
     bridge_url: str = 'http://127.0.0.1:8090'
     bridge_token: str = ''
     camera_snapshot_url: str = (
@@ -52,7 +52,7 @@ class VoiceConfig:
                 '/etc/trackmate/gemini_api_key',
             ),
             gemini_model=os.environ.get('TRACKMATE_VOICE_MODEL', 'gemini-4-live').strip(),
-            voice_name=os.environ.get('TRACKMATE_VOICE_NAME', 'Puck').strip(),
+            voice_name=os.environ.get('TRACKMATE_VOICE_NAME', 'Leda').strip(),
             bridge_url=os.environ.get('TRACKMATE_BRIDGE_URL', 'http://127.0.0.1:8090').rstrip('/'),
             bridge_token=_read_secret(
                 'TRACKMATE_API_TOKEN',
