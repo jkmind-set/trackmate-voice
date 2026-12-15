@@ -59,9 +59,15 @@ class KwsWakeDetector:
         mdir = Path(model_dir)
         bpe_model = mdir / 'bpe.model'
         tokens = mdir / 'tokens.txt'
-        encoder = mdir / 'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
-        decoder = mdir / 'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
-        joiner = mdir / 'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+        # Prefer full fp32 ONNX for better wake accuracy on soft/accented speech (RTF ~0.056 on Pi 5);
+        # fall back to int8 if fp32 files are absent.
+        encoder = mdir / 'encoder-epoch-12-avg-2-chunk-16-left-64.onnx'
+        decoder = mdir / 'decoder-epoch-12-avg-2-chunk-16-left-64.onnx'
+        joiner = mdir / 'joiner-epoch-12-avg-2-chunk-16-left-64.onnx'
+        if not encoder.is_file():
+            encoder = mdir / 'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+            decoder = mdir / 'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+            joiner = mdir / 'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
 
         for p in (bpe_model, tokens, encoder, decoder, joiner):
             if not p.is_file():
@@ -124,11 +130,12 @@ class KwsWakeDetector:
 async def wait_for_kws_wakeup(
     detector: KwsWakeDetector,
     capture_device: str = 'plughw:2,0',
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     """Listen offline on ALSA mic until a wake phrase matches, then release ALSA.
 
-    Periodically resets the Zipformer KWS stream during quiet pauses (using an
-    adaptive ambient noise floor) so long idle periods never drift decoder state.
+    Periodically resets the Zipformer KWS stream during quiet pauses every ~60s
+    so long idle periods never drift decoder state without clipping mid-phrase.
     """
     log.info(
         'Listening offline for %s on %s...',
@@ -136,7 +143,7 @@ async def wait_for_kws_wakeup(
         capture_device,
     )
     stream = detector.create_stream()
-    stop_event = asyncio.Event()
+    stop_event = cancel_event or asyncio.Event()
     matched = ''
 
     noise_floor = 0.03
@@ -144,8 +151,9 @@ async def wait_for_kws_wakeup(
     chunks_since_reset = 0
 
     async for chunk in capture_mic_chunks(device=capture_device, stop_event=stop_event):
+        if stop_event.is_set():
+            break
         level = rms_level(chunk)
-        # Slowly track ambient noise floor on quiet/normal chunks only.
         if level < noise_floor * 1.8:
             noise_floor = max(0.005, noise_floor * 0.94 + level * 0.06)
 
@@ -162,9 +170,8 @@ async def wait_for_kws_wakeup(
             stop_event.set()
             break
 
-        # Reset KWS beam state on a 1.0s quiet pause after >= 6s of audio,
-        # or hard-reset at 30s if the room is continuously noisy.
-        if (chunks_since_reset >= 60 and quiet_chunks >= 10) or chunks_since_reset >= 300:
+        # Gentle reset after >= 60s on a 2.0s quiet pause (never clips mid-phrase).
+        if (chunks_since_reset >= 600 and quiet_chunks >= 20) or chunks_since_reset >= 1800:
             await asyncio.to_thread(detector.reset_stream, stream)
             chunks_since_reset = 0
             quiet_chunks = 0

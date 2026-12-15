@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import os
 import subprocess
+import threading
 
 from .audio import (
     ALARM_CHIME_PCM,
@@ -131,6 +134,52 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
     )
 
 
+async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -> str:
+    """Race local sherpa-onnx KWS ('Hello Mate') with WonderEchoPro ('Hello Hiwonder')."""
+    kws_cancel = asyncio.Event()
+    we_stop = threading.Event()
+
+    async def run_kws() -> str:
+        return await wait_for_kws_wakeup(
+            detector,
+            cfg.alsa_capture_device,
+            cancel_event=kws_cancel,
+        )
+
+    tasks: list[asyncio.Task[str]] = [asyncio.create_task(run_kws(), name='kws')]
+
+    if os.path.exists(cfg.wonderecho_port) or os.path.exists('/dev/ttyUSB1'):
+        async def run_we() -> str:
+            try:
+                evt = await wait_for_wakeup(cfg.wonderecho_port, cfg.wonderecho_baud, stop_flag=we_stop)
+                return 'WONDERECHO' if evt is not None else ''
+            except Exception as exc:
+                log.warning('WonderEcho fallback unavailable: %s', exc)
+                # Stay pending until KWS completes rather than prematurely ending race.
+                while not we_stop.is_set():
+                    await asyncio.sleep(0.5)
+                return ''
+
+        tasks.append(asyncio.create_task(run_we(), name='wonderecho'))
+
+    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    kws_cancel.set()
+    we_stop.set()
+
+    matched = ''
+    for t in done:
+        with contextlib.suppress(Exception):
+            res = t.result()
+            if res:
+                matched = res
+
+    for t in pending:
+        with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            await asyncio.wait_for(t, timeout=2.0)
+
+    return matched
+
+
 async def _mode_kws(cfg: VoiceConfig) -> None:
     _set_speaker_volume(cfg.alsa_playback_device, cfg.speaker_volume_pct)
     bridge = TrackMateBridge(
@@ -147,7 +196,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
     )
     while True:
         try:
-            matched = await wait_for_kws_wakeup(detector, cfg.alsa_capture_device)
+            matched = await _wait_for_hybrid_wakeup(cfg, detector)
             if not matched:
                 await asyncio.sleep(0.5)
                 continue

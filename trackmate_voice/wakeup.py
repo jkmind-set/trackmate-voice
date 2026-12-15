@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from enum import Enum
 
 log = logging.getLogger('trackmate-voice.wakeup')
@@ -59,8 +60,12 @@ class WonderEchoParser:
         return events
 
 
-def wait_for_wakeup_blocking(port: str, baud: int = 115200) -> WakeEvent:
-    """Block in a worker thread until WonderEchoPro emits WAKEUP."""
+def wait_for_wakeup_blocking(
+    port: str,
+    baud: int = 115200,
+    stop_flag: threading.Event | None = None,
+) -> WakeEvent | None:
+    """Block in a worker thread until WonderEchoPro emits WAKEUP (or stop_flag is set)."""
     import os
     import serial  # lazy import so tests without pyserial work cleanly
 
@@ -82,18 +87,23 @@ def wait_for_wakeup_blocking(port: str, baud: int = 115200) -> WakeEvent:
     ser.reset_input_buffer()
     parser = WonderEchoParser()
     try:
-        while True:
+        while stop_flag is None or not stop_flag.is_set():
             chunk = ser.read(32)
             if not chunk:
                 continue
             for evt in parser.feed(chunk):
                 if evt == WakeEvent.WAKEUP:
                     return evt
+        return None
     finally:
         ser.close()
 
 
-async def wait_for_wakeup(port: str, baud: int = 115200) -> WakeEvent:
+async def wait_for_wakeup(
+    port: str,
+    baud: int = 115200,
+    stop_flag: threading.Event | None = None,
+) -> WakeEvent | None:
     """Async wrapper waiting for WonderEchoPro hardware wake packet."""
     log.info('Waiting for WonderEchoPro wake word on %s (%d baud)...', port, baud)
-    return await asyncio.to_thread(wait_for_wakeup_blocking, port, baud)
+    return await asyncio.to_thread(wait_for_wakeup_blocking, port, baud, stop_flag)
