@@ -32,6 +32,7 @@ Guidelines:
 - When asked to go somewhere, call list_rooms if you don't yet know the valid room ids, then call go_to_room with the matching room id and confirm briefly.
 - If go_to_room is blocked because TrackMate is charging, politely ask the user to unplug the charging cable first — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
+- You also have Google Search for live weather, news, time, and general knowledge — keep answers brief and spoken-friendly.
 - Never invent battery numbers or room names — call get_status or list_rooms first.
 - If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
 """
@@ -165,6 +166,10 @@ async def run_live_session(
         http_options={'api_version': 'v1beta'},
     )
 
+    system_text = SYSTEM_INSTRUCTION
+    if cfg.default_location:
+        system_text += f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
+
     live_config = types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
@@ -175,9 +180,12 @@ async def run_live_session(
             )
         ),
         system_instruction=types.Content(
-            parts=[types.Part(text=SYSTEM_INSTRUCTION)]
+            parts=[types.Part(text=system_text)]
         ),
-        tools=[types.Tool(function_declarations=build_tool_declarations(types))],
+        tools=[
+            types.Tool(function_declarations=build_tool_declarations(types)),
+            types.Tool(google_search=types.GoogleSearch()),
+        ],
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )

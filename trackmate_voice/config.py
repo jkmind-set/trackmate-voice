@@ -48,6 +48,7 @@ class VoiceConfig:
     echo_tail_ms: int = 400
     full_duplex: bool = False
     speaker_volume_pct: int = 80
+    default_location: str = ''
 
     @classmethod
     def from_env(cls) -> 'VoiceConfig':
@@ -91,4 +92,5 @@ class VoiceConfig:
             echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
             full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),
             speaker_volume_pct=int(os.environ.get('TRACKMATE_SPEAKER_VOLUME', '80')),
+            default_location=os.environ.get('TRACKMATE_DEFAULT_LOCATION', '').strip(),
         )
