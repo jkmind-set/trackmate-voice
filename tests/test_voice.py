@@ -4,8 +4,9 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from trackmate_voice.audio import SLEEP_CHIME_PCM, WAKE_CHIME_PCM, rms_level
+from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, rms_level
 from trackmate_voice.bridge import TrackMateBridge
+from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
 from trackmate_voice.kws_wake import format_keyword_label
 from trackmate_voice.live_session import ToolDispatcher
 from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, WonderEchoParser
@@ -169,6 +170,48 @@ class VoiceUnitTests(unittest.TestCase):
     def test_kws_label_formatting(self):
         self.assertEqual(format_keyword_label('Hello Mate'), 'HELLO_MATE')
         self.assertEqual(format_keyword_label('  hello   track mate! '), 'HELLO_TRACK_MATE')
+
+    def test_companion_time_rss_and_timers(self):
+        self.assertGreater(len(ALARM_CHIME_PCM), 4000)
+        now = get_current_time()
+        self.assertTrue(now['ok'])
+        self.assertIn(':', now['time_24h'])
+
+        sample_rss = b'''<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item><title>Headline One</title><source>NewsA</source><pubDate>Tue</pubDate></item>
+          <item><title>Headline Two</title><source>NewsB</source></item>
+          <item><title>Headline Three</title></item>
+        </channel></rss>'''
+        parsed = parse_rss_headlines(sample_rss, max_items=2)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]['title'], 'Headline One')
+        self.assertEqual(parsed[0]['source'], 'NewsA')
+
+        fired = []
+
+        async def test_timers():
+            async def on_fire(entry):
+                fired.append(entry.label)
+
+            mgr = TimerManager(on_fire=on_fire)
+            self.assertFalse(mgr.set_timer(0, 'bad')['ok'])
+            self.assertFalse(mgr.set_timer(99999, 'too long')['ok'])
+
+            r1 = mgr.set_timer(1, 'tea')
+            r2 = mgr.set_timer(60, 'pasta')
+            self.assertTrue(r1['ok'] and r2['ok'])
+            self.assertEqual(mgr.list_timers()['count'], 2)
+
+            c = mgr.cancel_timer('pasta')
+            self.assertTrue(c['ok'])
+            self.assertEqual(mgr.list_timers()['count'], 1)
+
+            await asyncio.sleep(1.15)
+            self.assertEqual(fired, ['tea'])
+            self.assertEqual(mgr.list_timers()['count'], 0)
+
+        asyncio.run(test_timers())
 
 
 if __name__ == '__main__':

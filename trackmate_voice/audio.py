@@ -44,6 +44,22 @@ def synth_chime_pcm(
 
 WAKE_CHIME_PCM = synth_chime_pcm(((587.33, 0.09), (880.0, 0.14)))
 SLEEP_CHIME_PCM = synth_chime_pcm(((659.25, 0.09), (440.0, 0.14)))
+ALARM_CHIME_PCM = synth_chime_pcm(
+    (
+        (880.0, 0.12),
+        (0.0, 0.06),
+        (1046.5, 0.12),
+        (0.0, 0.06),
+        (1318.5, 0.18),
+        (0.0, 0.18),
+        (880.0, 0.12),
+        (0.0, 0.06),
+        (1046.5, 0.12),
+        (0.0, 0.06),
+        (1318.5, 0.24),
+    ),
+    amplitude=0.35,
+)
 
 
 class AudioSpeaker:

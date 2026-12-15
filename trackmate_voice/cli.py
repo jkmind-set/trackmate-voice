@@ -8,6 +8,7 @@ import logging
 import subprocess
 
 from .audio import (
+    ALARM_CHIME_PCM,
     CAPTURE_RATE,
     PLAYBACK_RATE,
     WAKE_CHIME_PCM,
@@ -16,6 +17,7 @@ from .audio import (
     rms_level,
 )
 from .bridge import TrackMateBridge
+from .companion import ActiveTimer, TimerManager
 from .config import VoiceConfig
 from .kws_wake import KwsWakeDetector, wait_for_kws_wakeup
 from .live_session import run_live_session
@@ -104,6 +106,14 @@ async def _mode_test_wonderecho(cfg: VoiceConfig) -> None:
         ser.close()
 
 
+def _make_timer_manager(cfg: VoiceConfig) -> TimerManager:
+    async def on_timer_fire(entry: ActiveTimer) -> None:
+        log.info('Ringing alarm chime on %s for timer "%s"', cfg.alsa_playback_device, entry.label)
+        await play_one_shot_pcm(cfg.alsa_playback_device, ALARM_CHIME_PCM)
+
+    return TimerManager(on_fire=on_timer_fire)
+
+
 async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
     _set_speaker_volume(cfg.alsa_playback_device, cfg.speaker_volume_pct)
     bridge = TrackMateBridge(
@@ -111,7 +121,14 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
         api_token=cfg.bridge_token,
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
-    await run_live_session(cfg, bridge, play_chimes=True, greeting_text=greeting)
+    timers = _make_timer_manager(cfg)
+    await run_live_session(
+        cfg,
+        bridge,
+        play_chimes=True,
+        greeting_text=greeting,
+        timer_manager=timers,
+    )
 
 
 async def _mode_kws(cfg: VoiceConfig) -> None:
@@ -121,6 +138,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
         api_token=cfg.bridge_token,
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
+    timers = _make_timer_manager(cfg)
     detector = KwsWakeDetector(
         model_dir=cfg.kws_model_dir,
         phrases=cfg.wake_words,
@@ -134,7 +152,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
                 await asyncio.sleep(0.5)
                 continue
             log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
-            await run_live_session(cfg, bridge, play_chimes=True)
+            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
         except KeyboardInterrupt:
             break
         except Exception as exc:
@@ -163,11 +181,12 @@ async def _mode_wonderecho(cfg: VoiceConfig) -> None:
         api_token=cfg.bridge_token,
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
+    timers = _make_timer_manager(cfg)
     while True:
         try:
             await wait_for_wakeup(cfg.wonderecho_port, cfg.wonderecho_baud)
             log.info('Wake word detected! Starting Gemini Live session...')
-            await run_live_session(cfg, bridge, play_chimes=True)
+            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
         except KeyboardInterrupt:
             break
         except Exception as exc:

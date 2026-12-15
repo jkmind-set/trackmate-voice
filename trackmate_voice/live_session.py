@@ -18,6 +18,7 @@ from .audio import (
     rms_level,
 )
 from .bridge import TrackMateBridge, fetch_weather_open_meteo
+from .companion import TimerManager, fetch_news_rss, get_current_time
 from .config import VoiceConfig
 
 log = logging.getLogger('trackmate-voice.live')
@@ -33,7 +34,10 @@ Guidelines:
 - If go_to_room is blocked because TrackMate is charging, politely ask the user to unplug the charging cable first — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
 - When asked about the weather, call get_weather (pass the city if mentioned, or omit it to use your configured default location) and keep the reply brief and spoken-friendly.
-- Never invent battery numbers, weather, or room names — call the matching tool first.
+- When asked for the news or headlines, call get_news (optionally with a topic) and summarize the top 3 headlines briefly.
+- When asked for the time or date, call get_time.
+- When asked to set, check, or cancel a timer, call set_timer (convert minutes/hours to seconds), list_timers, or cancel_timer and confirm clearly.
+- Never invent battery numbers, time, weather, news, or room names — call the matching tool first.
 - If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
 """
 
@@ -106,6 +110,65 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
             },
         ),
         types_mod.FunctionDeclaration(
+            name='get_news',
+            description='Fetch top live news headlines from free public RSS feeds.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'topic': {
+                        'type': 'STRING',
+                        'description': 'Optional topic or region (e.g. "Singapore", "world", "tech", "sports"). Omit for general headlines.',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='get_time',
+            description='Get the current local time, day of week, and date.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='set_timer',
+            description='Set a countdown timer that rings on TrackMate speaker when finished.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'seconds': {
+                        'type': 'INTEGER',
+                        'description': 'Timer duration in seconds (convert minutes/hours to seconds, e.g. 5 minutes = 300).',
+                    },
+                    'label': {
+                        'type': 'STRING',
+                        'description': 'Optional short label for the timer (e.g. "tea", "pasta").',
+                    },
+                },
+                'required': ['seconds'],
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='list_timers',
+            description='List active countdown timers and their remaining seconds.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='cancel_timer',
+            description='Cancel an active timer by label, id, or "all".',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'target': {
+                        'type': 'STRING',
+                        'description': 'Timer label, id, or "all" to cancel all active timers.',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
             name='end_conversation',
             description='End the active voice session and return TrackMate to wake-word standby after saying goodbye.',
             behavior='NON_BLOCKING',
@@ -117,9 +180,15 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
 class ToolDispatcher:
     """Executes Gemini Live tool calls safely against TrackMateBridge."""
 
-    def __init__(self, bridge: TrackMateBridge, default_location: str = '') -> None:
+    def __init__(
+        self,
+        bridge: TrackMateBridge,
+        default_location: str = '',
+        timer_manager: TimerManager | None = None,
+    ) -> None:
         self.bridge = bridge
         self.default_location = default_location.strip()
+        self.timer_manager = timer_manager or TimerManager()
         self.end_requested = False
 
     async def execute(
@@ -143,6 +212,25 @@ class ToolDispatcher:
         if name == 'get_weather':
             loc = str(args.get('location') or '').strip() or self.default_location
             return await asyncio.to_thread(fetch_weather_open_meteo, loc)
+        if name == 'get_news':
+            topic = str(args.get('topic') or '').strip()
+            return await asyncio.to_thread(
+                fetch_news_rss,
+                topic,
+                5,
+                self.default_location,
+            )
+        if name == 'get_time':
+            return get_current_time()
+        if name == 'set_timer':
+            return self.timer_manager.set_timer(
+                seconds=args.get('seconds', 0),
+                label=str(args.get('label') or ''),
+            )
+        if name == 'list_timers':
+            return self.timer_manager.list_timers()
+        if name == 'cancel_timer':
+            return self.timer_manager.cancel_timer(str(args.get('target') or ''))
         if name == 'look_around':
             jpeg, status = await asyncio.to_thread(self.bridge.capture_camera_jpeg)
             if jpeg is None:
@@ -165,6 +253,7 @@ async def run_live_session(
     bridge: TrackMateBridge,
     play_chimes: bool = True,
     greeting_text: str | None = None,
+    timer_manager: TimerManager | None = None,
 ) -> None:
     """Run one complete Gemini 4 Live voice session until idle timeout or farewell."""
     if not cfg.gemini_api_key:
@@ -213,7 +302,11 @@ async def run_live_session(
         device=cfg.alsa_playback_device,
         echo_tail_ms=cfg.echo_tail_ms,
     )
-    dispatcher = ToolDispatcher(bridge, default_location=cfg.default_location)
+    dispatcher = ToolDispatcher(
+        bridge,
+        default_location=cfg.default_location,
+        timer_manager=timer_manager,
+    )
     stop_event = asyncio.Event()
     last_activity = time.monotonic()
     silence_chunk = bytes(CAPTURE_CHUNK_BYTES)
