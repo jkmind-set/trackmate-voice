@@ -347,4 +347,5 @@ async def run_live_session(
         if play_chimes:
             with contextlib.suppress(Exception):
                 await play_one_shot_pcm(cfg.alsa_playback_device, SLEEP_CHIME_PCM)
+                await asyncio.sleep(0.25)
         log.info('Gemini Live session closed.')

@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
-from .audio import CAPTURE_RATE, capture_mic_chunks
+from .audio import CAPTURE_RATE, capture_mic_chunks, rms_level
 
 log = logging.getLogger('trackmate-voice.kws')
 
@@ -103,6 +103,9 @@ class KwsWakeDetector:
     def create_stream(self):
         return self._kws.create_stream()
 
+    def reset_stream(self, stream) -> None:
+        self._kws.reset_stream(stream)
+
     def process_pcm16(self, stream, pcm16: bytes) -> str:
         """Feed 16 kHz S16_LE mono PCM bytes; returns matched keyword or empty string."""
         import numpy as np
@@ -122,7 +125,11 @@ async def wait_for_kws_wakeup(
     detector: KwsWakeDetector,
     capture_device: str = 'plughw:2,0',
 ) -> str:
-    """Listen offline on ALSA mic until a wake phrase matches, then release ALSA."""
+    """Listen offline on ALSA mic until a wake phrase matches, then release ALSA.
+
+    Periodically resets the Zipformer KWS stream during quiet pauses (using an
+    adaptive ambient noise floor) so long idle periods never drift decoder state.
+    """
     log.info(
         'Listening offline for %s on %s...',
         ', '.join(detector.phrases),
@@ -132,12 +139,35 @@ async def wait_for_kws_wakeup(
     stop_event = asyncio.Event()
     matched = ''
 
+    noise_floor = 0.03
+    quiet_chunks = 0
+    chunks_since_reset = 0
+
     async for chunk in capture_mic_chunks(device=capture_device, stop_event=stop_event):
+        level = rms_level(chunk)
+        # Slowly track ambient noise floor on quiet/normal chunks only.
+        if level < noise_floor * 1.8:
+            noise_floor = max(0.005, noise_floor * 0.94 + level * 0.06)
+
+        if level <= noise_floor * 1.35:
+            quiet_chunks += 1
+        else:
+            quiet_chunks = 0
+
         hit = await asyncio.to_thread(detector.process_pcm16, stream, chunk)
+        chunks_since_reset += 1
+
         if hit:
             matched = hit
             stop_event.set()
             break
+
+        # Reset KWS beam state on a 1.0s quiet pause after >= 6s of audio,
+        # or hard-reset at 30s if the room is continuously noisy.
+        if (chunks_since_reset >= 60 and quiet_chunks >= 10) or chunks_since_reset >= 300:
+            await asyncio.to_thread(detector.reset_stream, stream)
+            chunks_since_reset = 0
+            quiet_chunks = 0
 
     # Give ALSA a brief moment after arecord exits before opening live capture.
     await asyncio.sleep(0.08)
