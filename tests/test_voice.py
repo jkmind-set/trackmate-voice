@@ -154,6 +154,17 @@ class VoiceUnitTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_go_to_room_fails_closed_when_charging_unknown(self):
+        # Unreachable bridge -> charging unknown -> must refuse to drive
+        bridge = TrackMateBridge(
+            bridge_url='http://127.0.0.1:1',
+            api_token='demo-token',
+            timeout_sec=0.3,
+        )
+        res = bridge.go_to_room('kitchen')
+        self.assertFalse(res['ok'])
+        self.assertEqual(res.get('blocked_reason'), 'charging_unknown')
+
 
 if __name__ == '__main__':
     unittest.main()

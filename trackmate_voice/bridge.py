@@ -79,13 +79,20 @@ class TrackMateBridge:
         if not slug:
             return {'ok': False, 'error': 'Room name is required'}
 
-        # Safety guard: NEVER drive off while plugged into the charger!
+        # Safety guard (fail-closed): NEVER drive unless bridge explicitly confirms charging is False.
         status = self.get_status()
-        if status.get('charging') is True:
+        charging = status.get('charging')
+        if charging is True:
             return {
                 'ok': False,
                 'blocked_reason': 'charging',
                 'error': 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.',
+            }
+        if charging is not False:
+            return {
+                'ok': False,
+                'blocked_reason': 'charging_unknown',
+                'error': 'Cannot verify whether TrackMate is plugged into the charger. Refusing to drive for safety.',
             }
 
         # Validate against live room list if available so Gemini gets clear feedback.
