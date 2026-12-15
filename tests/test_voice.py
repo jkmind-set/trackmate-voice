@@ -11,7 +11,8 @@ from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, Wonde
 
 
 class _FakeServerState:
-    def __init__(self) -> None:
+    def __init__(self, charging: bool = False) -> None:
+        self.charging = charging
         self.last_post_path = ''
         self.last_auth = ''
 
@@ -33,7 +34,15 @@ def _start_fake_trackmate(state: _FakeServerState):
 
         def do_GET(self):
             if self.path == '/api/status':
-                self._send_json(200, {'online': True, 'room': 'study', 'battery_pct': 82})
+                self._send_json(
+                    200,
+                    {
+                        'online': True,
+                        'room': 'study',
+                        'battery_pct': 82,
+                        'charging': state.charging,
+                    },
+                )
                 return
             if self.path == '/api/rooms':
                 self._send_json(
@@ -127,6 +136,20 @@ class VoiceUnitTests(unittest.TestCase):
                 self.assertTrue(dispatcher.end_requested)
 
             asyncio.run(run_tools())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_go_to_room_blocked_while_charging(self):
+        state = _FakeServerState(charging=True)
+        srv, base = _start_fake_trackmate(state)
+        try:
+            bridge = TrackMateBridge(bridge_url=base, api_token='demo-token')
+            res = bridge.go_to_room('kitchen')
+            self.assertFalse(res['ok'])
+            self.assertEqual(res.get('blocked_reason'), 'charging')
+            # Must NOT send POST /api/go/... when plugged into charger
+            self.assertEqual(state.last_post_path, '')
         finally:
             srv.shutdown()
             srv.server_close()

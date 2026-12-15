@@ -82,8 +82,10 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## Security
+## Security & Safety
 
 - **No secrets in Git**: `GEMINI_API_KEY` and `TRACKMATE_API_TOKEN` are loaded from `0600` files in `/etc/trackmate/` and never logged.
+- **Charging drive guard**: `go_to_room` checks `GET :8090/api/status` first and **refuses to move** whenever `charging: true`, preventing TrackMate from driving off with his charging cable attached.
+- **In-earshot trust boundary**: WonderEchoPro's wake word ("Hello Hiwonder") is the only trigger — there is no speaker-ID / voiceprint verification, so anyone within earshot (family, guests, or a TV saying the wake phrase) can issue voice commands. Stop or disable `trackmate-voice.service` if you ever want voice control off.
 - **Session cost & timeout guard**: Idle sessions automatically close after `45 s` (well below Gemini Live's `120 s` inactivity timeout) and reopen only on wake word.
 - **Echo protection**: Half-duplex echo gating mutes outbound mic audio while TrackMate is speaking (`+400 ms` tail) so the speaker doesn't self-interrupt Gemini.

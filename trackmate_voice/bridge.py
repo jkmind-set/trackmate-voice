@@ -78,6 +78,16 @@ class TrackMateBridge:
         slug = room.strip().lower()
         if not slug:
             return {'ok': False, 'error': 'Room name is required'}
+
+        # Safety guard: NEVER drive off while plugged into the charger!
+        status = self.get_status()
+        if status.get('charging') is True:
+            return {
+                'ok': False,
+                'blocked_reason': 'charging',
+                'error': 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.',
+            }
+
         # Validate against live room list if available so Gemini gets clear feedback.
         rooms_resp = self.list_rooms()
         if rooms_resp.get('ok') and isinstance(rooms_resp.get('rooms'), list):

@@ -29,7 +29,8 @@ Guidelines:
 - Keep spoken replies short, natural, and conversational (1 to 2 sentences unless asked for detail).
 - You have tools to check your status/battery/room, list mapped rooms, drive to a room, stop immediately, localize yourself, look through your front camera, and end the conversation.
 - ALWAYS call stop_robot immediately if the user says "stop", "halt", "freeze", or "wait".
-- When asked to go somewhere, call go_to_room with the room id (study, kitchen, bedroom, hall, hallway, portico) and confirm briefly.
+- When asked to go somewhere, call list_rooms if you don't yet know the valid room ids, then call go_to_room with the matching room id and confirm briefly.
+- If go_to_room is blocked because TrackMate is charging, politely ask the user to unplug the charging cable first — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
 - Never invent battery numbers or room names — call get_status or list_rooms first.
 - If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
@@ -58,14 +59,14 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='go_to_room',
-            description='Autonomously navigate TrackMate to a named room (e.g. study, kitchen, bedroom, hall, hallway, portico).',
+            description='Autonomously navigate TrackMate to a named room from list_rooms. Automatically refuses if TrackMate is plugged into the charger.',
             behavior='NON_BLOCKING',
             parameters={
                 'type': 'OBJECT',
                 'properties': {
                     'room': {
                         'type': 'STRING',
-                        'description': 'Target room id or name (study, kitchen, bedroom, hall, hallway, portico).',
+                        'description': 'Target room id or name returned by list_rooms.',
                     }
                 },
                 'required': ['room'],
