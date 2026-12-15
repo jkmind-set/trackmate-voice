@@ -17,7 +17,7 @@ from .audio import (
     play_one_shot_pcm,
     rms_level,
 )
-from .bridge import TrackMateBridge
+from .bridge import TrackMateBridge, fetch_weather_open_meteo
 from .config import VoiceConfig
 
 log = logging.getLogger('trackmate-voice.live')
@@ -32,8 +32,8 @@ Guidelines:
 - When asked to go somewhere, call list_rooms if you don't yet know the valid room ids, then call go_to_room with the matching room id and confirm briefly.
 - If go_to_room is blocked because TrackMate is charging, politely ask the user to unplug the charging cable first — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
-- You also have Google Search for live weather, news, time, and general knowledge — keep answers brief and spoken-friendly.
-- Never invent battery numbers or room names — call get_status or list_rooms first.
+- When asked about the weather, call get_weather (pass the city if mentioned, or omit it to use your configured default location) and keep the reply brief and spoken-friendly.
+- Never invent battery numbers, weather, or room names — call the matching tool first.
 - If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
 """
 
@@ -92,6 +92,20 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
         types_mod.FunctionDeclaration(
+            name='get_weather',
+            description='Get live current weather and today high/low/rain chance for a city.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'location': {
+                        'type': 'STRING',
+                        'description': 'City name (optional if a default location is configured).',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
             name='end_conversation',
             description='End the active voice session and return TrackMate to wake-word standby after saying goodbye.',
             behavior='NON_BLOCKING',
@@ -103,8 +117,9 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
 class ToolDispatcher:
     """Executes Gemini Live tool calls safely against TrackMateBridge."""
 
-    def __init__(self, bridge: TrackMateBridge) -> None:
+    def __init__(self, bridge: TrackMateBridge, default_location: str = '') -> None:
         self.bridge = bridge
+        self.default_location = default_location.strip()
         self.end_requested = False
 
     async def execute(
@@ -125,6 +140,9 @@ class ToolDispatcher:
             return await asyncio.to_thread(self.bridge.stop_robot)
         if name == 'find_me':
             return await asyncio.to_thread(self.bridge.find_me)
+        if name == 'get_weather':
+            loc = str(args.get('location') or '').strip() or self.default_location
+            return await asyncio.to_thread(fetch_weather_open_meteo, loc)
         if name == 'look_around':
             jpeg, status = await asyncio.to_thread(self.bridge.capture_camera_jpeg)
             if jpeg is None:
@@ -170,6 +188,10 @@ async def run_live_session(
     if cfg.default_location:
         system_text += f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
 
+    live_tools = [types.Tool(function_declarations=build_tool_declarations(types))]
+    if cfg.enable_google_search:
+        live_tools.append(types.Tool(google_search=types.GoogleSearch()))
+
     live_config = types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
@@ -182,10 +204,7 @@ async def run_live_session(
         system_instruction=types.Content(
             parts=[types.Part(text=system_text)]
         ),
-        tools=[
-            types.Tool(function_declarations=build_tool_declarations(types)),
-            types.Tool(google_search=types.GoogleSearch()),
-        ],
+        tools=live_tools,
         input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
@@ -194,7 +213,7 @@ async def run_live_session(
         device=cfg.alsa_playback_device,
         echo_tail_ms=cfg.echo_tail_ms,
     )
-    dispatcher = ToolDispatcher(bridge)
+    dispatcher = ToolDispatcher(bridge, default_location=cfg.default_location)
     stop_event = asyncio.Event()
     last_activity = time.monotonic()
     silence_chunk = bytes(CAPTURE_CHUNK_BYTES)

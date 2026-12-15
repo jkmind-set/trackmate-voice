@@ -132,3 +132,86 @@ class TrackMateBridge:
                 return data, 'ok'
         except Exception as exc:
             return None, f'Camera snapshot failed: {exc}'
+
+
+_WMO_CODES = {
+    0: 'clear sky',
+    1: 'mainly clear',
+    2: 'partly cloudy',
+    3: 'overcast',
+    45: 'foggy',
+    48: 'rime fog',
+    51: 'light drizzle',
+    53: 'moderate drizzle',
+    55: 'dense drizzle',
+    61: 'light rain',
+    63: 'moderate rain',
+    65: 'heavy rain',
+    71: 'light snow',
+    73: 'moderate snow',
+    75: 'heavy snow',
+    80: 'light rain showers',
+    81: 'moderate rain showers',
+    82: 'heavy rain showers',
+    95: 'thunderstorm',
+    96: 'thunderstorm with hail',
+    99: 'heavy thunderstorm with hail',
+}
+
+
+def fetch_weather_open_meteo(location: str, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Fetch live weather for any city via free no-key Open-Meteo APIs."""
+    query = location.strip()
+    if not query:
+        return {
+            'ok': False,
+            'error': 'Please specify a city name (or set TRACKMATE_DEFAULT_LOCATION in voice.env).',
+        }
+    try:
+        geo_url = (
+            'https://geocoding-api.open-meteo.com/v1/search?'
+            + urllib.parse.urlencode({'name': query, 'count': 1, 'language': 'en', 'format': 'json'})
+        )
+        with _DIRECT_OPENER.open(geo_url, timeout=timeout_sec) as resp:
+            geo = json.loads(resp.read().decode('utf-8', 'ignore'))
+        results = geo.get('results') or []
+        if not results:
+            return {'ok': False, 'error': f'Could not find city "{query}"'}
+        place = results[0]
+        lat, lon = place['latitude'], place['longitude']
+        place_name = ', '.join(
+            p for p in (place.get('name'), place.get('country')) if p
+        )
+
+        wx_url = (
+            'https://api.open-meteo.com/v1/forecast?'
+            + urllib.parse.urlencode(
+                {
+                    'latitude': lat,
+                    'longitude': lon,
+                    'current': 'temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m',
+                    'daily': 'temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+                    'timezone': 'auto',
+                    'forecast_days': 1,
+                }
+            )
+        )
+        with _DIRECT_OPENER.open(wx_url, timeout=timeout_sec) as resp:
+            wx = json.loads(resp.read().decode('utf-8', 'ignore'))
+        cur = wx.get('current') or {}
+        daily = wx.get('daily') or {}
+        code = int(cur.get('weather_code', -1))
+        return {
+            'ok': True,
+            'location': place_name,
+            'condition': _WMO_CODES.get(code, f'weather code {code}'),
+            'temp_c': cur.get('temperature_2m'),
+            'feels_like_c': cur.get('apparent_temperature'),
+            'humidity_pct': cur.get('relative_humidity_2m'),
+            'wind_kmh': cur.get('wind_speed_10m'),
+            'today_high_c': (daily.get('temperature_2m_max') or [None])[0],
+            'today_low_c': (daily.get('temperature_2m_min') or [None])[0],
+            'rain_chance_pct': (daily.get('precipitation_probability_max') or [None])[0],
+        }
+    except Exception as exc:
+        return {'ok': False, 'error': f'Weather lookup failed: {exc}'}
