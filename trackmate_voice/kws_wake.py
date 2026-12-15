@@ -1,0 +1,144 @@
+"""Offline local wake-word listener using sherpa-onnx KeywordSpotter.
+
+Streams 16 kHz mono PCM from TrackMate's USB mic (`plughw:2,0`) at $0 cloud cost
+until one of the configured wake phrases (default: "Hello Mate", "Hello TrackMate")
+is detected, then cleanly releases ALSA before handing the mic to Gemini 4 Live.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import tempfile
+from pathlib import Path
+from typing import Iterable
+
+from .audio import CAPTURE_RATE, capture_mic_chunks
+
+log = logging.getLogger('trackmate-voice.kws')
+
+
+def format_keyword_label(phrase: str) -> str:
+    """Format an underscore-delimited @LABEL safe for sherpa-onnx keywords.txt."""
+    cleaned = '_'.join(phrase.strip().upper().split())
+    return ''.join(ch for ch in cleaned if ch.isalnum() or ch == '_') or 'WAKE'
+
+
+def build_keywords_lines(phrases: Iterable[str], bpe_model_path: str) -> list[str]:
+    """Encode plain-English wake phrases into sherpa-onnx BPE keyword lines."""
+    import sentencepiece as spm
+
+    sp = spm.SentencePieceProcessor(model_file=bpe_model_path)
+    lines: list[str] = []
+    for raw in phrases:
+        phrase = ' '.join(raw.strip().split())
+        if not phrase:
+            continue
+        pieces = sp.encode(phrase.upper(), out_type=str)
+        if not pieces:
+            continue
+        label = format_keyword_label(phrase)
+        lines.append(f'{" ".join(pieces)} @{label}')
+    return lines
+
+
+class KwsWakeDetector:
+    """Reusable sherpa-onnx KeywordSpotter loaded once at service startup."""
+
+    def __init__(
+        self,
+        model_dir: str,
+        phrases: Iterable[str],
+        keywords_score: float = 1.5,
+        keywords_threshold: float = 0.25,
+        num_threads: int = 2,
+    ) -> None:
+        import sherpa_onnx
+
+        mdir = Path(model_dir)
+        bpe_model = mdir / 'bpe.model'
+        tokens = mdir / 'tokens.txt'
+        encoder = mdir / 'encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+        decoder = mdir / 'decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+        joiner = mdir / 'joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx'
+
+        for p in (bpe_model, tokens, encoder, decoder, joiner):
+            if not p.is_file():
+                raise FileNotFoundError(f'Missing sherpa-onnx KWS model file: {p}')
+
+        lines = build_keywords_lines(phrases, str(bpe_model))
+        if not lines:
+            raise ValueError('At least one wake phrase is required')
+
+        self._tmp_kw = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.keywords.txt', encoding='utf-8', delete=False
+        )
+        try:
+            self._tmp_kw.write('\n'.join(lines) + '\n')
+            self._tmp_kw.flush()
+            self._tmp_kw.close()
+            self._kws = sherpa_onnx.KeywordSpotter(
+                tokens=str(tokens),
+                encoder=str(encoder),
+                decoder=str(decoder),
+                joiner=str(joiner),
+                num_threads=num_threads,
+                keywords_file=self._tmp_kw.name,
+                keywords_score=keywords_score,
+                keywords_threshold=keywords_threshold,
+            )
+        finally:
+            if os.path.exists(self._tmp_kw.name):
+                os.unlink(self._tmp_kw.name)
+
+        self.phrases = list(phrases)
+        log.info(
+            'Offline KWS ready (phrases=%s, score=%.2f, threshold=%.2f)',
+            self.phrases,
+            keywords_score,
+            keywords_threshold,
+        )
+
+    def create_stream(self):
+        return self._kws.create_stream()
+
+    def process_pcm16(self, stream, pcm16: bytes) -> str:
+        """Feed 16 kHz S16_LE mono PCM bytes; returns matched keyword or empty string."""
+        import numpy as np
+
+        samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        stream.accept_waveform(CAPTURE_RATE, samples)
+        while self._kws.is_ready(stream):
+            self._kws.decode_stream(stream)
+            result = self._kws.get_result(stream)
+            if result:
+                self._kws.reset_stream(stream)
+                return str(result).strip()
+        return ''
+
+
+async def wait_for_kws_wakeup(
+    detector: KwsWakeDetector,
+    capture_device: str = 'plughw:2,0',
+) -> str:
+    """Listen offline on ALSA mic until a wake phrase matches, then release ALSA."""
+    log.info(
+        'Listening offline for %s on %s...',
+        ', '.join(detector.phrases),
+        capture_device,
+    )
+    stream = detector.create_stream()
+    stop_event = asyncio.Event()
+    matched = ''
+
+    async for chunk in capture_mic_chunks(device=capture_device, stop_event=stop_event):
+        hit = await asyncio.to_thread(detector.process_pcm16, stream, chunk)
+        if hit:
+            matched = hit
+            stop_event.set()
+            break
+
+    # Give ALSA a brief moment after arecord exits before opening live capture.
+    await asyncio.sleep(0.08)
+    return matched

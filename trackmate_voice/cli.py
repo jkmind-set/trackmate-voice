@@ -17,6 +17,7 @@ from .audio import (
 )
 from .bridge import TrackMateBridge
 from .config import VoiceConfig
+from .kws_wake import KwsWakeDetector, wait_for_kws_wakeup
 from .live_session import run_live_session
 from .wakeup import WonderEchoParser, wait_for_wakeup
 
@@ -113,6 +114,48 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
     await run_live_session(cfg, bridge, play_chimes=True, greeting_text=greeting)
 
 
+async def _mode_kws(cfg: VoiceConfig) -> None:
+    _set_speaker_volume(cfg.alsa_playback_device, cfg.speaker_volume_pct)
+    bridge = TrackMateBridge(
+        bridge_url=cfg.bridge_url,
+        api_token=cfg.bridge_token,
+        camera_snapshot_url=cfg.camera_snapshot_url,
+    )
+    detector = KwsWakeDetector(
+        model_dir=cfg.kws_model_dir,
+        phrases=cfg.wake_words,
+        keywords_score=cfg.kws_score,
+        keywords_threshold=cfg.kws_threshold,
+    )
+    while True:
+        try:
+            matched = await wait_for_kws_wakeup(detector, cfg.alsa_capture_device)
+            if not matched:
+                await asyncio.sleep(0.5)
+                continue
+            log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
+            await run_live_session(cfg, bridge, play_chimes=True)
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            log.error('KWS voice loop error: %s', exc)
+            await asyncio.sleep(3.0)
+
+
+async def _mode_test_kws(cfg: VoiceConfig) -> None:
+    detector = KwsWakeDetector(
+        model_dir=cfg.kws_model_dir,
+        phrases=cfg.wake_words,
+        keywords_score=cfg.kws_score,
+        keywords_threshold=cfg.kws_threshold,
+    )
+    log.info('Say one of %s (Ctrl+C to exit)...', cfg.wake_words)
+    while True:
+        matched = await wait_for_kws_wakeup(detector, cfg.alsa_capture_device)
+        if matched:
+            log.info('>>> KWS MATCHED: %s <<<', matched)
+
+
 async def _mode_wonderecho(cfg: VoiceConfig) -> None:
     _set_speaker_volume(cfg.alsa_playback_device, cfg.speaker_volume_pct)
     bridge = TrackMateBridge(
@@ -140,9 +183,9 @@ def main() -> None:
     p = argparse.ArgumentParser(description='TrackMate Gemini 4 Live onboard voice companion')
     p.add_argument(
         '--mode',
-        choices=('wonderecho', 'session', 'test-audio', 'test-wonderecho'),
-        default='wonderecho',
-        help='wonderecho: wait for hardware wake word; session: start live session immediately.',
+        choices=('kws', 'wonderecho', 'session', 'test-kws', 'test-audio', 'test-wonderecho'),
+        default='kws',
+        help='kws: local offline wake word (Hello Mate / Hello TrackMate); wonderecho: hardware wake word; session: start immediately.',
     )
     p.add_argument(
         '--greeting',
@@ -156,10 +199,14 @@ def main() -> None:
         asyncio.run(_mode_test_audio(cfg))
     elif args.mode == 'test-wonderecho':
         asyncio.run(_mode_test_wonderecho(cfg))
+    elif args.mode == 'test-kws':
+        asyncio.run(_mode_test_kws(cfg))
     elif args.mode == 'session':
         asyncio.run(_mode_session(cfg, args.greeting))
-    else:
+    elif args.mode == 'wonderecho':
         asyncio.run(_mode_wonderecho(cfg))
+    else:
+        asyncio.run(_mode_kws(cfg))
 
 
 if __name__ == '__main__':

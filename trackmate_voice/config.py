@@ -38,6 +38,12 @@ class VoiceConfig:
     alsa_playback_device: str = 'plughw:2,0'
     wonderecho_port: str = '/dev/wonderecho'
     wonderecho_baud: int = 115200
+    kws_model_dir: str = (
+        '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
+    )
+    wake_words: tuple[str, ...] = ('HELLO MATE', 'HELLO TRACK MATE', 'HELLO TRACKMATE')
+    kws_score: float = 1.5
+    kws_threshold: float = 0.25
     idle_timeout_sec: float = 45.0
     echo_tail_ms: int = 400
     full_duplex: bool = False
@@ -67,6 +73,20 @@ class VoiceConfig:
             alsa_playback_device=os.environ.get('TRACKMATE_ALSA_PLAYBACK', 'plughw:2,0').strip(),
             wonderecho_port=os.environ.get('TRACKMATE_WONDERECHO_PORT', '/dev/wonderecho').strip(),
             wonderecho_baud=int(os.environ.get('TRACKMATE_WONDERECHO_BAUD', '115200')),
+            kws_model_dir=os.environ.get(
+                'TRACKMATE_KWS_MODEL_DIR',
+                '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01',
+            ).strip(),
+            wake_words=tuple(
+                w.strip()
+                for w in os.environ.get(
+                    'TRACKMATE_WAKE_WORDS',
+                    'HELLO MATE,HELLO TRACK MATE,HELLO TRACKMATE',
+                ).split(',')
+                if w.strip()
+            ),
+            kws_score=float(os.environ.get('TRACKMATE_KWS_SCORE', '1.5')),
+            kws_threshold=float(os.environ.get('TRACKMATE_KWS_THRESHOLD', '0.25')),
             idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
             echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
             full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),

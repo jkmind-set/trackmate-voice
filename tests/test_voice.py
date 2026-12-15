@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from trackmate_voice.audio import SLEEP_CHIME_PCM, WAKE_CHIME_PCM, rms_level
 from trackmate_voice.bridge import TrackMateBridge
+from trackmate_voice.kws_wake import format_keyword_label
 from trackmate_voice.live_session import ToolDispatcher
 from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, WonderEchoParser
 
@@ -164,6 +165,10 @@ class VoiceUnitTests(unittest.TestCase):
         res = bridge.go_to_room('kitchen')
         self.assertFalse(res['ok'])
         self.assertEqual(res.get('blocked_reason'), 'charging_unknown')
+
+    def test_kws_label_formatting(self):
+        self.assertEqual(format_keyword_label('Hello Mate'), 'HELLO_MATE')
+        self.assertEqual(format_keyword_label('  hello   track mate! '), 'HELLO_TRACK_MATE')
 
 
 if __name__ == '__main__':

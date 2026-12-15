@@ -2,20 +2,21 @@
 
 Real-time onboard voice + vision companion for **[TrackMate](https://github.com/jkmind-set/trackmate-ros2)** running on the Raspberry Pi 5 host using the **Gemini 4 Live API** (`gemini-4-live`, `google-genai >= 3.2.0`, `v1beta`).
 
-Say **"Hello Hiwonder"** to wake TrackMate (zero idle API cost), talk naturally, send him to any mapped room, ask for battery/status, trigger instant **STOP**, or ask *"What do you see?"* using his live Aurora 930 RGB camera.
+Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero idle API cost via `sherpa-onnx` Keyword Spotter), talk naturally in the **Leda** voice, send him to any mapped room, ask for battery/status, trigger instant **STOP**, or ask *"What do you see?"* using his live Aurora 930 RGB camera.
 
 ---
 
 ## Architecture
 
 ```text
-  WonderEchoPro (USB Audio card 2 + /dev/ttyUSB1)
+  USB Mic & Speaker (ALSA card 2 · plughw:2,0)
        │
-       ├── Wake packet (0xAA 0x55 0x03 0x00 0xFB) ──▶ Opens Gemini 4 Live session
-       ├── arecord 16 kHz PCM ──▶ [Half-Duplex Echo Gate] ──▶ Gemini 4 Live (v1beta)
+       ├── Offline KWS (sherpa-onnx, $0 idle) ──▶ "Hello Mate" / "Hello TrackMate"
+       │                                           └─▶ Opens Gemini 4 Live session
+       ├── arecord 16 kHz PCM ──▶ [Half-Duplex Echo Gate] ──▶ Gemini 4 Live (v1beta, Leda)
        └── aplay   24 kHz PCM ◀────────────────────────────── Gemini 4 Live audio out
                                                                    │
-                                                            NON_BLOCKING tools
+                                                         BLOCKING / NON_BLOCKING tools
                                                                    ▼
                                            TrackMate Bridge (:8090) + Camera (:8080)
                                     (get_status, list_rooms, go_to_room, stop_robot,
