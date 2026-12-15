@@ -42,8 +42,8 @@ class VoiceConfig:
         '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
     )
     wake_words: tuple[str, ...] = ('HELLO MATE', 'HELLO TRACK MATE', 'HELLO TRACKMATE')
-    kws_score: float = 1.5
-    kws_threshold: float = 0.25
+    kws_score: float = 2.0
+    kws_threshold: float = 0.15
     idle_timeout_sec: float = 45.0
     echo_tail_ms: int = 400
     full_duplex: bool = False
@@ -85,8 +85,8 @@ class VoiceConfig:
                 ).split(',')
                 if w.strip()
             ),
-            kws_score=float(os.environ.get('TRACKMATE_KWS_SCORE', '1.5')),
-            kws_threshold=float(os.environ.get('TRACKMATE_KWS_THRESHOLD', '0.25')),
+            kws_score=float(os.environ.get('TRACKMATE_KWS_SCORE', '2.0')),
+            kws_threshold=float(os.environ.get('TRACKMATE_KWS_THRESHOLD', '0.15')),
             idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
             echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
             full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),
