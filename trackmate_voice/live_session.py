@@ -131,7 +131,8 @@ class ToolDispatcher:
                 await send_video_cb(jpeg)
             return {
                 'ok': True,
-                'message': f'Captured live {len(jpeg)}-byte camera frame and sent it to your video input. Describe what you see.',
+                '_image_jpeg': jpeg,
+                'message': f'Captured live {len(jpeg)}-byte photo from TrackMate front camera. Describe only what is actually visible in the attached image.',
             }
         if name == 'end_conversation':
             self.end_requested = True
@@ -279,13 +280,28 @@ async def run_live_session(
                             for call in tool_call.function_calls:
                                 call_args = dict(call.args) if call.args else {}
                                 result = await dispatcher.execute(
-                                    call.name, call_args, send_video_cb=send_video
+                                    call.name, call_args, send_video_cb=None
                                 )
+                                image_jpeg = result.pop('_image_jpeg', None)
+                                fr_parts = None
+                                if image_jpeg and hasattr(types, 'FunctionResponsePart') and hasattr(types, 'FunctionResponseBlob'):
+                                    fr_parts = [
+                                        types.FunctionResponsePart(
+                                            inline_data=types.FunctionResponseBlob(
+                                                mime_type='image/jpeg',
+                                                data=image_jpeg,
+                                            )
+                                        )
+                                    ]
+                                elif image_jpeg:
+                                    await send_video(image_jpeg)
+                                    await asyncio.sleep(0.25)
                                 responses.append(
                                     types.FunctionResponse(
                                         id=call.id,
                                         name=call.name,
                                         response=result,
+                                        parts=fr_parts,
                                     )
                                 )
                             await session.send_tool_response(function_responses=responses)
@@ -310,6 +326,12 @@ async def run_live_session(
             ]
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             stop_event.set()
+            for t in done:
+                exc = t.exception()
+                if exc and not isinstance(exc, asyncio.CancelledError):
+                    log.warning('Task %s failed: %r', t.get_name(), exc)
+                else:
+                    log.info('Session ended by task: %s', t.get_name())
             for t in pending:
                 t.cancel()
             for t in pending:

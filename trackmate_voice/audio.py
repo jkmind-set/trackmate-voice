@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import struct
 import time
 from typing import AsyncIterator
+
+log = logging.getLogger('trackmate-voice.audio')
 
 CAPTURE_RATE = 16000
 PLAYBACK_RATE = 24000
@@ -170,7 +173,7 @@ async def capture_mic_chunks(
         '-t',
         'raw',
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
     )
     assert proc.stdout is not None
     try:
@@ -183,6 +186,16 @@ async def capture_mic_chunks(
             except asyncio.TimeoutError:
                 continue
             except asyncio.IncompleteReadError:
+                err = b''
+                if proc.stderr:
+                    with contextlib.suppress(Exception):
+                        err = await asyncio.wait_for(proc.stderr.read(), timeout=0.5)
+                log.warning(
+                    'arecord (%s) ended early (rc=%s): %s',
+                    device,
+                    proc.returncode,
+                    err.decode('utf-8', 'ignore').strip(),
+                )
                 break
             yield chunk
     finally:
