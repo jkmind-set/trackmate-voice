@@ -1,0 +1,74 @@
+"""Runtime configuration loaded from environment variables and 0600 secret files.
+
+Secrets (GEMINI_API_KEY, TRACKMATE_API_TOKEN) are read from env or chmod-600
+files outside Git and are NEVER logged or printed.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+def _read_secret(env_var: str, file_env_var: str, default_path: str) -> str:
+    direct = os.environ.get(env_var, '').strip()
+    if direct:
+        return direct
+    path = os.environ.get(file_env_var, default_path).strip()
+    if path and os.path.isfile(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return f.read().strip()
+        except OSError:
+            return ''
+    return ''
+
+
+@dataclass(frozen=True)
+class VoiceConfig:
+    gemini_api_key: str
+    gemini_model: str = 'gemini-4-live'
+    voice_name: str = 'Puck'
+    bridge_url: str = 'http://127.0.0.1:8090'
+    bridge_token: str = ''
+    camera_snapshot_url: str = (
+        'http://127.0.0.1:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image'
+    )
+    alsa_capture_device: str = 'plughw:2,0'
+    alsa_playback_device: str = 'plughw:2,0'
+    wonderecho_port: str = '/dev/ttyUSB1'
+    wonderecho_baud: int = 115200
+    idle_timeout_sec: float = 45.0
+    echo_tail_ms: int = 400
+    full_duplex: bool = False
+    speaker_volume_pct: int = 80
+
+    @classmethod
+    def from_env(cls) -> 'VoiceConfig':
+        return cls(
+            gemini_api_key=_read_secret(
+                'GEMINI_API_KEY',
+                'GEMINI_API_KEY_FILE',
+                '/etc/trackmate/gemini_api_key',
+            ),
+            gemini_model=os.environ.get('TRACKMATE_VOICE_MODEL', 'gemini-4-live').strip(),
+            voice_name=os.environ.get('TRACKMATE_VOICE_NAME', 'Puck').strip(),
+            bridge_url=os.environ.get('TRACKMATE_BRIDGE_URL', 'http://127.0.0.1:8090').rstrip('/'),
+            bridge_token=_read_secret(
+                'TRACKMATE_API_TOKEN',
+                'TRACKMATE_API_TOKEN_FILE',
+                '/etc/trackmate/bridge_token',
+            ),
+            camera_snapshot_url=os.environ.get(
+                'TRACKMATE_CAMERA_SNAPSHOT_URL',
+                'http://127.0.0.1:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image',
+            ).strip(),
+            alsa_capture_device=os.environ.get('TRACKMATE_ALSA_CAPTURE', 'plughw:2,0').strip(),
+            alsa_playback_device=os.environ.get('TRACKMATE_ALSA_PLAYBACK', 'plughw:2,0').strip(),
+            wonderecho_port=os.environ.get('TRACKMATE_WONDERECHO_PORT', '/dev/ttyUSB1').strip(),
+            wonderecho_baud=int(os.environ.get('TRACKMATE_WONDERECHO_BAUD', '115200')),
+            idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
+            echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
+            full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),
+            speaker_volume_pct=int(os.environ.get('TRACKMATE_SPEAKER_VOLUME', '80')),
+        )

@@ -1,0 +1,20 @@
+[Unit]
+Description=TrackMate Onboard Voice Companion (Gemini 4 Live)
+After=network-online.target sound.target trackmate-house-nav.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+WorkingDirectory=/home/pi/trackmate-voice
+EnvironmentFile=-/etc/trackmate/voice.env
+ExecStart=/home/pi/trackmate-voice/.venv/bin/python -m trackmate_voice --mode wonderecho
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

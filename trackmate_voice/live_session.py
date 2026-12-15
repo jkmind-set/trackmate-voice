@@ -1,0 +1,322 @@
+"""Gemini 4 Live (`gemini-4-live`, v1beta) voice + vision + ROS tool session."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from typing import Any
+
+from .audio import (
+    CAPTURE_CHUNK_BYTES,
+    SLEEP_CHIME_PCM,
+    WAKE_CHIME_PCM,
+    AudioSpeaker,
+    capture_mic_chunks,
+    play_one_shot_pcm,
+    rms_level,
+)
+from .bridge import TrackMateBridge
+from .config import VoiceConfig
+
+log = logging.getLogger('trackmate-voice.live')
+
+SYSTEM_INSTRUCTION = """You are TrackMate, a friendly, concise home tracked robot running ROS 2 on a Raspberry Pi 5.
+You speak directly through your onboard speaker and listen through your onboard microphone.
+
+Guidelines:
+- Keep spoken replies short, natural, and conversational (1 to 2 sentences unless asked for detail).
+- You have tools to check your status/battery/room, list mapped rooms, drive to a room, stop immediately, localize yourself, look through your front camera, and end the conversation.
+- ALWAYS call stop_robot immediately if the user says "stop", "halt", "freeze", or "wait".
+- When asked to go somewhere, call go_to_room with the room id (study, kitchen, bedroom, hall, hallway, portico) and confirm briefly.
+- When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
+- Never invent battery numbers or room names — call get_status or list_rooms first.
+- If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
+"""
+
+
+def build_tool_declarations(types_mod: Any) -> list[Any]:
+    """Build Gemini 4 Live NON_BLOCKING FunctionDeclarations for TrackMate."""
+    return [
+        types_mod.FunctionDeclaration(
+            name='get_status',
+            description='Get TrackMate current room, pose status, battery percentage/voltage, charging state, and navigation state.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='list_rooms',
+            description='List all named rooms on TrackMate house map.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='go_to_room',
+            description='Autonomously navigate TrackMate to a named room (e.g. study, kitchen, bedroom, hall, hallway, portico).',
+            behavior='NON_BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'room': {
+                        'type': 'STRING',
+                        'description': 'Target room id or name (study, kitchen, bedroom, hall, hallway, portico).',
+                    }
+                },
+                'required': ['room'],
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='stop_robot',
+            description='Trigger immediate emergency STOP: cancel navigation and halt tracks right away.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='find_me',
+            description='Run instant LiDAR scan-match room localization so TrackMate figures out which room it is in.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='look_around',
+            description='Capture a live JPEG photo from TrackMate front Aurora 930 RGB camera so you can see and describe what is in front of you.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='end_conversation',
+            description='End the active voice session and return TrackMate to wake-word standby after saying goodbye.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+    ]
+
+
+class ToolDispatcher:
+    """Executes Gemini Live tool calls safely against TrackMateBridge."""
+
+    def __init__(self, bridge: TrackMateBridge) -> None:
+        self.bridge = bridge
+        self.end_requested = False
+
+    async def execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        send_video_cb: Any | None = None,
+    ) -> dict[str, Any]:
+        log.info('[TOOL] %s(%s)', name, args)
+        if name == 'get_status':
+            return await asyncio.to_thread(self.bridge.get_status)
+        if name == 'list_rooms':
+            return await asyncio.to_thread(self.bridge.list_rooms)
+        if name == 'go_to_room':
+            room = str(args.get('room', ''))
+            return await asyncio.to_thread(self.bridge.go_to_room, room)
+        if name == 'stop_robot':
+            return await asyncio.to_thread(self.bridge.stop_robot)
+        if name == 'find_me':
+            return await asyncio.to_thread(self.bridge.find_me)
+        if name == 'look_around':
+            jpeg, status = await asyncio.to_thread(self.bridge.capture_camera_jpeg)
+            if jpeg is None:
+                return {'ok': False, 'error': status}
+            if send_video_cb is not None:
+                await send_video_cb(jpeg)
+            return {
+                'ok': True,
+                'message': f'Captured live {len(jpeg)}-byte camera frame and sent it to your video input. Describe what you see.',
+            }
+        if name == 'end_conversation':
+            self.end_requested = True
+            return {'ok': True, 'message': 'Ending session after your farewell.'}
+        return {'ok': False, 'error': f'Unknown tool: {name}'}
+
+
+async def run_live_session(
+    cfg: VoiceConfig,
+    bridge: TrackMateBridge,
+    play_chimes: bool = True,
+    greeting_text: str | None = None,
+) -> None:
+    """Run one complete Gemini 4 Live voice session until idle timeout or farewell."""
+    if not cfg.gemini_api_key:
+        raise RuntimeError(
+            'GEMINI_API_KEY is not configured (set env var or /etc/trackmate/gemini_api_key)'
+        )
+
+    from google import genai
+    from google.genai import types
+
+    if play_chimes:
+        await play_one_shot_pcm(cfg.alsa_playback_device, WAKE_CHIME_PCM)
+
+    # Live API requires v1beta explicitly on google-genai >= 3.0.0.
+    client = genai.Client(
+        api_key=cfg.gemini_api_key,
+        http_options={'api_version': 'v1beta'},
+    )
+
+    live_config = types.LiveConnectConfig(
+        response_modalities=[types.Modality.AUDIO],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                    voice_name=cfg.voice_name
+                )
+            )
+        ),
+        system_instruction=types.Content(
+            parts=[types.Part(text=SYSTEM_INSTRUCTION)]
+        ),
+        tools=[types.Tool(function_declarations=build_tool_declarations(types))],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+
+    speaker = AudioSpeaker(
+        device=cfg.alsa_playback_device,
+        echo_tail_ms=cfg.echo_tail_ms,
+    )
+    dispatcher = ToolDispatcher(bridge)
+    stop_event = asyncio.Event()
+    last_activity = time.monotonic()
+    silence_chunk = bytes(CAPTURE_CHUNK_BYTES)
+
+    log.info('Connecting to Gemini Live (%s, voice=%s)...', cfg.gemini_model, cfg.voice_name)
+    try:
+        async with client.aio.live.connect(
+            model=cfg.gemini_model,
+            config=live_config,
+        ) as session:
+            log.info('Gemini Live session connected! Speak now.')
+            await speaker.start()
+
+            if greeting_text:
+                await session.send_realtime_input(text=greeting_text)
+
+            async def send_video(jpeg_bytes: bytes) -> None:
+                await session.send_realtime_input(
+                    video=types.Blob(data=jpeg_bytes, mime_type='image/jpeg')
+                )
+
+            async def mic_sender() -> None:
+                nonlocal last_activity
+                async for chunk in capture_mic_chunks(
+                    device=cfg.alsa_capture_device,
+                    stop_event=stop_event,
+                ):
+                    if stop_event.is_set():
+                        break
+                    # Half-duplex echo gate prevents speaker output from
+                    # triggering self-interruption on close-coupled mic/speaker.
+                    if not cfg.full_duplex and speaker.is_speaking:
+                        to_send = silence_chunk
+                    else:
+                        to_send = chunk
+                        if rms_level(chunk) > 0.025:
+                            last_activity = time.monotonic()
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=to_send, mime_type='audio/pcm;rate=16000')
+                    )
+
+            async def receiver() -> None:
+                nonlocal last_activity
+                while not stop_event.is_set():
+                    async for msg in session.receive():
+                        if stop_event.is_set():
+                            return
+
+                        if getattr(msg, 'go_away', None):
+                            log.info('Server GoAway received — closing session cleanly')
+                            stop_event.set()
+                            return
+
+                        sc = getattr(msg, 'server_content', None)
+                        if sc:
+                            if getattr(sc, 'interrupted', False):
+                                log.info('[LIVE] Barge-in interrupted')
+                                await speaker.interrupt()
+
+                            in_tr = getattr(sc, 'input_transcription', None)
+                            if in_tr and getattr(in_tr, 'text', None):
+                                log.info('[USER] %s', in_tr.text.strip())
+                                last_activity = time.monotonic()
+
+                            out_tr = getattr(sc, 'output_transcription', None)
+                            if out_tr and getattr(out_tr, 'text', None):
+                                log.info('[TRACKMATE] %s', out_tr.text.strip())
+                                last_activity = time.monotonic()
+
+                            model_turn = getattr(sc, 'model_turn', None)
+                            if model_turn and getattr(model_turn, 'parts', None):
+                                # Process ALL parts in each server event.
+                                for part in model_turn.parts:
+                                    inline = getattr(part, 'inline_data', None)
+                                    if inline and getattr(inline, 'data', None):
+                                        last_activity = time.monotonic()
+                                        await speaker.write_pcm(inline.data)
+
+                            if getattr(sc, 'turn_complete', False):
+                                last_activity = time.monotonic()
+                                if dispatcher.end_requested:
+                                    # Allow queued farewell audio to finish playing.
+                                    while speaker.is_speaking:
+                                        await asyncio.sleep(0.1)
+                                    stop_event.set()
+                                    return
+
+                        tool_call = getattr(msg, 'tool_call', None)
+                        if tool_call and getattr(tool_call, 'function_calls', None):
+                            last_activity = time.monotonic()
+                            responses = []
+                            for call in tool_call.function_calls:
+                                call_args = dict(call.args) if call.args else {}
+                                result = await dispatcher.execute(
+                                    call.name, call_args, send_video_cb=send_video
+                                )
+                                responses.append(
+                                    types.FunctionResponse(
+                                        id=call.id,
+                                        name=call.name,
+                                        response=result,
+                                    )
+                                )
+                            await session.send_tool_response(function_responses=responses)
+
+            async def idle_watchdog() -> None:
+                while not stop_event.is_set():
+                    await asyncio.sleep(1.0)
+                    if speaker.is_speaking:
+                        continue
+                    if (time.monotonic() - last_activity) >= cfg.idle_timeout_sec:
+                        log.info(
+                            'Session idle for %.0fs — closing cleanly to save quota',
+                            cfg.idle_timeout_sec,
+                        )
+                        stop_event.set()
+                        return
+
+            tasks = [
+                asyncio.create_task(mic_sender(), name='mic_sender'),
+                asyncio.create_task(receiver(), name='receiver'),
+                asyncio.create_task(idle_watchdog(), name='idle_watchdog'),
+            ]
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            stop_event.set()
+            for t in pending:
+                t.cancel()
+            for t in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+            for t in done:
+                exc = t.exception()
+                if exc and not isinstance(exc, asyncio.CancelledError):
+                    raise exc
+    finally:
+        await speaker.close()
+        if play_chimes:
+            with contextlib.suppress(Exception):
+                await play_one_shot_pcm(cfg.alsa_playback_device, SLEEP_CHIME_PCM)
+        log.info('Gemini Live session closed.')

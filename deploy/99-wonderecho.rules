@@ -1,0 +1,4 @@
+# Create stable /dev/wonderecho symlink for MentorPi Tank's WonderEchoPro CH340 port
+# (handles both direct hub port 3-2.1:1.0 and nested hub port 3-2.1.1:1.0).
+SUBSYSTEM=="tty", KERNELS=="3-2.1:1.0", SYMLINK+="wonderecho", MODE:="0666", GROUP:="dialout"
+SUBSYSTEM=="tty", KERNELS=="3-2.1.1:1.0", SYMLINK+="wonderecho", MODE:="0666", GROUP:="dialout"
