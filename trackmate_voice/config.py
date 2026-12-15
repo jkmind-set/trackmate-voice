@@ -36,7 +36,7 @@ class VoiceConfig:
     )
     alsa_capture_device: str = 'plughw:2,0'
     alsa_playback_device: str = 'plughw:2,0'
-    wonderecho_port: str = '/dev/ttyUSB1'
+    wonderecho_port: str = '/dev/wonderecho'
     wonderecho_baud: int = 115200
     idle_timeout_sec: float = 45.0
     echo_tail_ms: int = 400
@@ -65,7 +65,7 @@ class VoiceConfig:
             ).strip(),
             alsa_capture_device=os.environ.get('TRACKMATE_ALSA_CAPTURE', 'plughw:2,0').strip(),
             alsa_playback_device=os.environ.get('TRACKMATE_ALSA_PLAYBACK', 'plughw:2,0').strip(),
-            wonderecho_port=os.environ.get('TRACKMATE_WONDERECHO_PORT', '/dev/ttyUSB1').strip(),
+            wonderecho_port=os.environ.get('TRACKMATE_WONDERECHO_PORT', '/dev/wonderecho').strip(),
             wonderecho_baud=int(os.environ.get('TRACKMATE_WONDERECHO_BAUD', '115200')),
             idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
             echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),

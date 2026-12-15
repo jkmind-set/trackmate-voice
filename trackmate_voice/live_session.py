@@ -37,18 +37,23 @@ Guidelines:
 
 
 def build_tool_declarations(types_mod: Any) -> list[Any]:
-    """Build Gemini 4 Live NON_BLOCKING FunctionDeclarations for TrackMate."""
+    """Build Gemini 4 Live FunctionDeclarations for TrackMate.
+
+    Read-only inspection tools (get_status, list_rooms, look_around) use BLOCKING
+    so Gemini waits for real telemetry / camera JPEG before speaking (no guessing).
+    Action tools (go_to_room, stop_robot, find_me, end_conversation) stay NON_BLOCKING.
+    """
     return [
         types_mod.FunctionDeclaration(
             name='get_status',
             description='Get TrackMate current room, pose status, battery percentage/voltage, charging state, and navigation state.',
-            behavior='NON_BLOCKING',
+            behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
         types_mod.FunctionDeclaration(
             name='list_rooms',
             description='List all named rooms on TrackMate house map.',
-            behavior='NON_BLOCKING',
+            behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
         types_mod.FunctionDeclaration(
@@ -81,7 +86,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         types_mod.FunctionDeclaration(
             name='look_around',
             description='Capture a live JPEG photo from TrackMate front Aurora 930 RGB camera so you can see and describe what is in front of you.',
-            behavior='NON_BLOCKING',
+            behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
         types_mod.FunctionDeclaration(

@@ -61,10 +61,16 @@ class WonderEchoParser:
 
 def wait_for_wakeup_blocking(port: str, baud: int = 115200) -> WakeEvent:
     """Block in a worker thread until WonderEchoPro emits WAKEUP."""
+    import os
     import serial  # lazy import so tests without pyserial work cleanly
 
+    resolved = port
+    if not os.path.exists(resolved) and resolved == '/dev/wonderecho' and os.path.exists('/dev/ttyUSB1'):
+        log.warning('/dev/wonderecho not found, falling back to /dev/ttyUSB1')
+        resolved = '/dev/ttyUSB1'
+
     ser = serial.Serial()
-    ser.port = port
+    ser.port = resolved
     ser.baudrate = baud
     ser.bytesize = serial.EIGHTBITS
     ser.parity = serial.PARITY_NONE
