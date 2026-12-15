@@ -110,11 +110,19 @@ async def _mode_test_wonderecho(cfg: VoiceConfig) -> None:
 
 
 def _make_timer_manager(cfg: VoiceConfig) -> TimerManager:
+    holder: list[TimerManager] = []
+
     async def on_timer_fire(entry: ActiveTimer) -> None:
         log.info('Ringing alarm chime on %s for timer "%s"', cfg.alsa_playback_device, entry.label)
-        await play_one_shot_pcm(cfg.alsa_playback_device, ALARM_CHIME_PCM)
+        speaker = holder[0].active_speaker if holder else None
+        if speaker is not None:
+            await speaker.write_pcm(ALARM_CHIME_PCM)
+        else:
+            await play_one_shot_pcm(cfg.alsa_playback_device, ALARM_CHIME_PCM)
 
-    return TimerManager(on_fire=on_timer_fire)
+    mgr = TimerManager(on_fire=on_timer_fire)
+    holder.append(mgr)
+    return mgr
 
 
 async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:

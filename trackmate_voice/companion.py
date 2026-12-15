@@ -116,6 +116,10 @@ class TimerManager:
         self._on_fire = on_fire
         self._timers: dict[int, ActiveTimer] = {}
         self._next_id = 1
+        self.active_speaker: Any | None = None
+
+    def set_active_speaker(self, speaker: Any | None) -> None:
+        self.active_speaker = speaker
 
     def set_timer(self, seconds: int, label: str = '') -> dict[str, Any]:
         try:

@@ -319,6 +319,8 @@ async def run_live_session(
         ) as session:
             log.info('Gemini Live session connected! Speak now.')
             await speaker.start()
+            if timer_manager is not None:
+                timer_manager.set_active_speaker(speaker)
 
             if greeting_text:
                 await session.send_realtime_input(text=greeting_text)
@@ -463,6 +465,8 @@ async def run_live_session(
                 if exc and not isinstance(exc, asyncio.CancelledError):
                     raise exc
     finally:
+        if timer_manager is not None:
+            timer_manager.set_active_speaker(None)
         await speaker.close()
         if play_chimes:
             with contextlib.suppress(Exception):
