@@ -4,11 +4,18 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from types import SimpleNamespace
+
 from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, rms_level
 from trackmate_voice.bridge import TrackMateBridge
 from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
+from trackmate_voice.config import VoiceConfig
 from trackmate_voice.kws_wake import format_keyword_label
-from trackmate_voice.live_session import ToolDispatcher
+from trackmate_voice.live_session import (
+    SYSTEM_INSTRUCTION,
+    ToolDispatcher,
+    build_live_config,
+)
 from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, WonderEchoParser
 
 
@@ -212,6 +219,60 @@ class VoiceUnitTests(unittest.TestCase):
             self.assertEqual(mgr.list_timers()['count'], 0)
 
         asyncio.run(test_timers())
+
+    def test_language_pinning_and_background_speech_config(self):
+        # Language pinning & background-speech discipline must appear early (before Guidelines)
+        lang_idx = SYSTEM_INSTRUCTION.find('Always reply in English only')
+        bg_idx = SYSTEM_INSTRUCTION.find('Speech not addressed to TrackMate')
+        guide_idx = SYSTEM_INSTRUCTION.find('Guidelines:')
+        self.assertGreater(lang_idx, 0)
+        self.assertGreater(bg_idx, lang_idx)
+        self.assertLess(bg_idx, guide_idx)
+        self.assertIn('unless John explicitly asks', SYSTEM_INSTRUCTION)
+        self.assertIn('stay completely silent', SYSTEM_INSTRUCTION)
+
+        # Fake SDK types namespace so build_live_config is verified without network/SDK install
+        class _FakeObj:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        fake_types = SimpleNamespace(
+            Modality=SimpleNamespace(AUDIO='AUDIO'),
+            FunctionDeclaration=lambda **kw: _FakeObj(**kw),
+            Tool=lambda **kw: _FakeObj(**kw),
+            GoogleSearch=lambda **kw: _FakeObj(**kw),
+            PrebuiltVoiceConfig=lambda **kw: _FakeObj(**kw),
+            VoiceConfig=lambda **kw: _FakeObj(**kw),
+            SpeechConfig=lambda **kw: _FakeObj(**kw),
+            Part=lambda **kw: _FakeObj(**kw),
+            Content=lambda **kw: _FakeObj(**kw),
+            AudioTranscriptionConfig=lambda **kw: _FakeObj(**kw),
+            LiveConnectConfig=lambda **kw: _FakeObj(**kw),
+        )
+        cfg = VoiceConfig(gemini_api_key='fake-key')
+        self.assertEqual(cfg.speech_language, 'en-US')
+        self.assertEqual(cfg.input_languages, ('en-SG', 'en-US'))
+        self.assertEqual(cfg.idle_timeout_sec, 45.0)
+
+        live_cfg = build_live_config(cfg, fake_types)
+        self.assertEqual(live_cfg.speech_config.language_code, 'en-US')
+        self.assertEqual(live_cfg.input_audio_transcription.language_codes, ['en-SG', 'en-US'])
+        self.assertEqual(live_cfg.output_audio_transcription.language_codes, ['en-US'])
+        decls = live_cfg.tools[0].function_declarations
+        by_name = {d.name: d for d in decls}
+        self.assertEqual(len(by_name), 13)
+        for blocking_tool in (
+            'get_status',
+            'list_rooms',
+            'look_around',
+            'get_weather',
+            'get_news',
+            'get_time',
+            'set_timer',
+            'list_timers',
+            'cancel_timer',
+        ):
+            self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
 
 
 if __name__ == '__main__':

@@ -29,6 +29,8 @@ class VoiceConfig:
     gemini_api_key: str
     gemini_model: str = 'gemini-4-live'
     voice_name: str = 'Leda'
+    speech_language: str = 'en-US'
+    input_languages: tuple[str, ...] = ('en-SG', 'en-US')
     bridge_url: str = 'http://127.0.0.1:8090'
     bridge_token: str = ''
     camera_snapshot_url: str = (
@@ -61,6 +63,13 @@ class VoiceConfig:
             ),
             gemini_model=os.environ.get('TRACKMATE_VOICE_MODEL', 'gemini-4-live').strip(),
             voice_name=os.environ.get('TRACKMATE_VOICE_NAME', 'Leda').strip(),
+            speech_language=os.environ.get('TRACKMATE_SPEECH_LANGUAGE', 'en-US').strip() or 'en-US',
+            input_languages=tuple(
+                lang.strip()
+                for lang in os.environ.get('TRACKMATE_INPUT_LANGUAGES', 'en-SG,en-US').split(',')
+                if lang.strip()
+            )
+            or ('en-SG', 'en-US'),
             bridge_url=os.environ.get('TRACKMATE_BRIDGE_URL', 'http://127.0.0.1:8090').rstrip('/'),
             bridge_token=_read_secret(
                 'TRACKMATE_API_TOKEN',

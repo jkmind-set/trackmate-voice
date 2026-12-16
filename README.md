@@ -81,11 +81,25 @@ sudo install -m 0600 -o pi -g pi deploy/voice.env.example /etc/trackmate/voice.e
 python3 -m unittest discover -s tests -v
 ```
 
+### Manual Verification: Language Drift & Background Speech (2-Minute Test)
+
+1. Tail live timestamped transcripts on TrackMate:
+   ```bash
+   ssh pi@<trackmate-host> "journalctl -u trackmate-voice.service -f"
+   ```
+2. Wake TrackMate (**"Hello Mate"**) and ask a quick question (*"What time is it?"*) so the session is open.
+3. Have **two people converse naturally near TrackMate for ~2 minutes** — mix English and another language (e.g., Hindi/Telugu/Spanish phrases), talking **to each other** rather than TrackMate.
+   - **Pass (background discipline):** TrackMate stays silent (no unsolicited interjections or *"I didn't catch that"* replies).
+4. Directly address TrackMate (*"TrackMate, what's your battery?"* or *"How's the weather?"*).
+   - **Pass (English lock):** TrackMate replies clearly in **English** with real tool data.
+5. Inspect `[USER]`, `[TRACKMATE]`, and `[TURN_SUMMARY]` timestamps in `journalctl` to confirm what the model heard and verify zero language flips.
+
 ---
 
 ## Security & Safety
 
 - **No secrets in Git**: `GEMINI_API_KEY` and `TRACKMATE_API_TOKEN` are loaded from `0600` files in `/etc/trackmate/` and never logged.
+- **English-only & background-speech discipline**: `SYSTEM_INSTRUCTION`, `SpeechConfig.language_code` (`en-US`), and `AudioTranscriptionConfig.language_codes` (`en-SG,en-US`) pin replies to English unless explicitly requested otherwise and instruct TrackMate to ignore side conversations not addressed to him.
 - **Charging drive guard**: `go_to_room` checks `GET :8090/api/status` first and **refuses to move** whenever `charging: true`, preventing TrackMate from driving off with his charging cable attached.
 - **In-earshot trust boundary**: WonderEchoPro's wake word ("Hello Hiwonder") is the only trigger — there is no speaker-ID / voiceprint verification, so anyone within earshot (family, guests, or a TV saying the wake phrase) can issue voice commands. Stop or disable `trackmate-voice.service` if you ever want voice control off.
 - **Session cost & timeout guard**: Idle sessions automatically close after `45 s` (well below Gemini Live's `120 s` inactivity timeout) and reopen only on wake word.

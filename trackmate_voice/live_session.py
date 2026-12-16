@@ -26,6 +26,10 @@ log = logging.getLogger('trackmate-voice.live')
 SYSTEM_INSTRUCTION = """You are TrackMate, a friendly, concise home tracked robot running ROS 2 on a Raspberry Pi 5.
 You speak directly through your onboard speaker and listen through your onboard microphone.
 
+CRITICAL LANGUAGE & LISTENING RULES (HIGHEST PRIORITY):
+- Always reply in English only, regardless of the language you hear or think you hear. Never switch languages, even if the user or background speakers use another language, unless John explicitly asks you to speak another language in this conversation.
+- Speech not addressed to TrackMate (people talking to each other, side conversations, TV, or ambient chatter) must be ignored — stay completely silent, do not answer, do not apologize, and do not comment. Only respond to speech directed at TrackMate.
+
 Guidelines:
 - Keep spoken replies short, natural, and conversational (1 to 2 sentences unless asked for detail).
 - You have tools to check your status/battery/room, list mapped rooms, drive to a room, stop immediately, localize yourself, look through your front camera, and end the conversation.
@@ -248,6 +252,48 @@ class ToolDispatcher:
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
 
+def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
+    """Build Gemini 4 Live LiveConnectConfig with English language pinning and tools."""
+    system_text = SYSTEM_INSTRUCTION
+    if cfg.default_location:
+        system_text += (
+            f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
+        )
+
+    live_tools = [types_mod.Tool(function_declarations=build_tool_declarations(types_mod))]
+    if cfg.enable_google_search:
+        live_tools.append(types_mod.Tool(google_search=types_mod.GoogleSearch()))
+
+    speech_kwargs: dict[str, Any] = {
+        'voice_config': types_mod.VoiceConfig(
+            prebuilt_voice_config=types_mod.PrebuiltVoiceConfig(
+                voice_name=cfg.voice_name
+            )
+        )
+    }
+    if cfg.speech_language:
+        speech_kwargs['language_code'] = cfg.speech_language
+
+    in_tr_kwargs: dict[str, Any] = {}
+    if cfg.input_languages:
+        in_tr_kwargs['language_codes'] = list(cfg.input_languages)
+
+    out_tr_kwargs: dict[str, Any] = {}
+    if cfg.speech_language:
+        out_tr_kwargs['language_codes'] = [cfg.speech_language]
+
+    return types_mod.LiveConnectConfig(
+        response_modalities=[types_mod.Modality.AUDIO],
+        speech_config=types_mod.SpeechConfig(**speech_kwargs),
+        system_instruction=types_mod.Content(
+            parts=[types_mod.Part(text=system_text)]
+        ),
+        tools=live_tools,
+        input_audio_transcription=types_mod.AudioTranscriptionConfig(**in_tr_kwargs),
+        output_audio_transcription=types_mod.AudioTranscriptionConfig(**out_tr_kwargs),
+    )
+
+
 async def run_live_session(
     cfg: VoiceConfig,
     bridge: TrackMateBridge,
@@ -273,30 +319,7 @@ async def run_live_session(
         http_options={'api_version': 'v1beta'},
     )
 
-    system_text = SYSTEM_INSTRUCTION
-    if cfg.default_location:
-        system_text += f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
-
-    live_tools = [types.Tool(function_declarations=build_tool_declarations(types))]
-    if cfg.enable_google_search:
-        live_tools.append(types.Tool(google_search=types.GoogleSearch()))
-
-    live_config = types.LiveConnectConfig(
-        response_modalities=[types.Modality.AUDIO],
-        speech_config=types.SpeechConfig(
-            voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                    voice_name=cfg.voice_name
-                )
-            )
-        ),
-        system_instruction=types.Content(
-            parts=[types.Part(text=system_text)]
-        ),
-        tools=live_tools,
-        input_audio_transcription=types.AudioTranscriptionConfig(),
-        output_audio_transcription=types.AudioTranscriptionConfig(),
-    )
+    live_config = build_live_config(cfg, types)
 
     speaker = AudioSpeaker(
         device=cfg.alsa_playback_device,
@@ -311,7 +334,13 @@ async def run_live_session(
     last_activity = time.monotonic()
     silence_chunk = bytes(CAPTURE_CHUNK_BYTES)
 
-    log.info('Connecting to Gemini Live (%s, voice=%s)...', cfg.gemini_model, cfg.voice_name)
+    log.info(
+        'Connecting to Gemini Live (%s, voice=%s, speech_lang=%s, input_langs=%s)...',
+        cfg.gemini_model,
+        cfg.voice_name,
+        cfg.speech_language,
+        ','.join(cfg.input_languages),
+    )
     try:
         async with client.aio.live.connect(
             model=cfg.gemini_model,
@@ -344,7 +373,9 @@ async def run_live_session(
                         to_send = silence_chunk
                     else:
                         to_send = chunk
-                        if rms_level(chunk) > 0.025:
+                        # Only count loud direct speech toward raw RMS activity so
+                        # ambient room/motor hum (~0.04 RMS) doesn't block idle close.
+                        if rms_level(chunk) > 0.08:
                             last_activity = time.monotonic()
                     await session.send_realtime_input(
                         audio=types.Blob(data=to_send, mime_type='audio/pcm;rate=16000')
@@ -352,6 +383,8 @@ async def run_live_session(
 
             async def receiver() -> None:
                 nonlocal last_activity
+                user_turn_parts: list[str] = []
+                model_turn_parts: list[str] = []
                 while not stop_event.is_set():
                     async for msg in session.receive():
                         if stop_event.is_set():
@@ -370,13 +403,19 @@ async def run_live_session(
 
                             in_tr = getattr(sc, 'input_transcription', None)
                             if in_tr and getattr(in_tr, 'text', None):
-                                log.info('[USER] %s', in_tr.text.strip())
-                                last_activity = time.monotonic()
+                                text = in_tr.text.strip()
+                                if text:
+                                    user_turn_parts.append(text)
+                                    log.info('[USER] %s', text)
+                                    last_activity = time.monotonic()
 
                             out_tr = getattr(sc, 'output_transcription', None)
                             if out_tr and getattr(out_tr, 'text', None):
-                                log.info('[TRACKMATE] %s', out_tr.text.strip())
-                                last_activity = time.monotonic()
+                                text = out_tr.text.strip()
+                                if text:
+                                    model_turn_parts.append(text)
+                                    log.info('[TRACKMATE] %s', text)
+                                    last_activity = time.monotonic()
 
                             model_turn = getattr(sc, 'model_turn', None)
                             if model_turn and getattr(model_turn, 'parts', None):
@@ -388,6 +427,14 @@ async def run_live_session(
                                         await speaker.write_pcm(inline.data)
 
                             if getattr(sc, 'turn_complete', False):
+                                if user_turn_parts or model_turn_parts:
+                                    log.info(
+                                        '[TURN_SUMMARY] user="%s" -> trackmate="%s"',
+                                        ' '.join(user_turn_parts),
+                                        ' '.join(model_turn_parts),
+                                    )
+                                    user_turn_parts.clear()
+                                    model_turn_parts.clear()
                                 last_activity = time.monotonic()
                                 if dispatcher.end_requested:
                                     # Allow queued farewell audio to finish playing.
