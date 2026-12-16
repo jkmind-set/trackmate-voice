@@ -20,6 +20,7 @@ from .audio import (
 from .bridge import TrackMateBridge, fetch_weather_open_meteo
 from .companion import TimerManager, fetch_news_rss, get_current_time
 from .config import VoiceConfig
+from .pte_drill import PteDrillManager
 
 log = logging.getLogger('trackmate-voice.live')
 
@@ -43,6 +44,16 @@ Guidelines:
 - When asked to set, check, or cancel a timer, call set_timer (convert minutes/hours to seconds), list_timers, or cancel_timer and confirm clearly.
 - Never invent battery numbers, time, weather, news, or room names — call the matching tool first.
 - If the user says "goodbye", "go to sleep", "thanks, that's all", or "stop listening", say a brief farewell and call end_conversation.
+
+PTE Speaking Drill Mode (practice only — never scored):
+- When John says "start PTE drill" or "PTE practice", call start_pte_drill (pass the drill name if he specified Repeat Sentence, Read Aloud, or Describe Image; otherwise leave drill empty so you ask which one he wants, noting Repeat Sentence is the default).
+- When John asks for the next sentence/topic or switches drill, call next_pte_item.
+- When John says "stop drill" or "end drill", call stop_pte_drill immediately and return to normal conversation with no further drill prompts.
+- NEVER state, estimate, or imply a PTE score, band, numeric rating, or pass/fail judgement. Feedback must be descriptive only, 2 to 3 short sentences, and mention once per session that scored mocks live in his practice portal.
+- Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait for John to repeat it, then note exact missed/substituted words and fluency (hesitations/restarts) and offer the next sentence.
+- Read Aloud: let John read his sentence from the portal/app aloud, then comment ONLY on clarity, pacing, and obvious mispronunciations you actually heard — never invent errors.
+- Describe Image: state the topic from the tool and stay completely silent during the 25-second prep until [PTE_TIMER_CUE] tells you to say "Begin.", then listen silently while he speaks (~35-40 s) and give brief feedback on structure (overview -> details -> conclusion), fluency, and timing.
+- Even during PTE drills, ignore background speech and side conversations — only John's directed speech counts as a drill answer.
 """
 
 
@@ -178,6 +189,40 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
             behavior='NON_BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
+        types_mod.FunctionDeclaration(
+            name='start_pte_drill',
+            description='Start PTE speaking practice drill mode (repeat_sentence, read_aloud, or describe_image). Leave drill empty to ask John which drill he wants (default: repeat_sentence).',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'drill': {
+                        'type': 'STRING',
+                        'description': 'Optional drill name: "repeat_sentence", "read_aloud", or "describe_image". Omit if John did not specify one.',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='next_pte_item',
+            description='Get the next PTE drill sentence/topic (gently ramping Repeat Sentence difficulty) or switch/start the chosen drill.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'drill': {
+                        'type': 'STRING',
+                        'description': 'Optional drill name ("repeat_sentence", "read_aloud", or "describe_image") to select or switch to.',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='stop_pte_drill',
+            description='Exit PTE speaking drill mode cleanly and return to normal TrackMate conversation.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
     ]
 
 
@@ -189,10 +234,12 @@ class ToolDispatcher:
         bridge: TrackMateBridge,
         default_location: str = '',
         timer_manager: TimerManager | None = None,
+        pte_drill: PteDrillManager | None = None,
     ) -> None:
         self.bridge = bridge
         self.default_location = default_location.strip()
         self.timer_manager = timer_manager or TimerManager()
+        self.pte_drill = pte_drill or PteDrillManager()
         self.end_requested = False
 
     async def execute(
@@ -247,8 +294,15 @@ class ToolDispatcher:
                 'message': f'Captured live {len(jpeg)}-byte photo from TrackMate front camera. Describe only what is actually visible in the attached image.',
             }
         if name == 'end_conversation':
+            self.pte_drill.reset()
             self.end_requested = True
             return {'ok': True, 'message': 'Ending session after your farewell.'}
+        if name == 'start_pte_drill':
+            return self.pte_drill.start_drill(str(args.get('drill') or ''))
+        if name == 'next_pte_item':
+            return self.pte_drill.next_item(str(args.get('drill') or ''))
+        if name == 'stop_pte_drill':
+            return self.pte_drill.stop_drill()
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
 
@@ -325,10 +379,12 @@ async def run_live_session(
         device=cfg.alsa_playback_device,
         echo_tail_ms=cfg.echo_tail_ms,
     )
+    pte_drill = PteDrillManager()
     dispatcher = ToolDispatcher(
         bridge,
         default_location=cfg.default_location,
         timer_manager=timer_manager,
+        pte_drill=pte_drill,
     )
     stop_event = asyncio.Event()
     last_activity = time.monotonic()
@@ -350,6 +406,31 @@ async def run_live_session(
             await speaker.start()
             if timer_manager is not None:
                 timer_manager.set_active_speaker(speaker)
+
+            async def wait_for_speech_done() -> None:
+                # Wait briefly for TrackMate to start reading the Describe Image topic,
+                # then wait until playback finishes before starting the 25s prep timer.
+                deadline_start = time.monotonic() + 6.0
+                while not stop_event.is_set() and not speaker.is_speaking and time.monotonic() < deadline_start:
+                    await asyncio.sleep(0.1)
+                deadline_end = time.monotonic() + 15.0
+                while not stop_event.is_set() and speaker.is_speaking and time.monotonic() < deadline_end:
+                    await asyncio.sleep(0.1)
+
+            async def send_pte_cue(cue_text: str) -> None:
+                nonlocal last_activity
+                if stop_event.is_set():
+                    return
+                last_activity = time.monotonic()
+                if play_chimes:
+                    with contextlib.suppress(Exception):
+                        await speaker.write_pcm(WAKE_CHIME_PCM)
+                await session.send_realtime_input(text=cue_text)
+
+            pte_drill.set_callbacks(
+                on_cue=send_pte_cue,
+                wait_for_speech_done=wait_for_speech_done,
+            )
 
             if greeting_text:
                 await session.send_realtime_input(text=greeting_text)
@@ -433,6 +514,12 @@ async def run_live_session(
                                         ' '.join(user_turn_parts),
                                         ' '.join(model_turn_parts),
                                     )
+                                    if (
+                                        pte_drill.describe_phase == 'speaking'
+                                        and user_turn_parts
+                                        and model_turn_parts
+                                    ):
+                                        pte_drill.finish_describe_speaking()
                                     user_turn_parts.clear()
                                     model_turn_parts.clear()
                                 last_activity = time.monotonic()
@@ -477,9 +564,13 @@ async def run_live_session(
                             await session.send_tool_response(function_responses=responses)
 
             async def idle_watchdog() -> None:
+                nonlocal last_activity
                 while not stop_event.is_set():
                     await asyncio.sleep(1.0)
-                    if speaker.is_speaking:
+                    if speaker.is_speaking or pte_drill.is_describe_timer_running:
+                        if pte_drill.is_describe_timer_running:
+                            # Keep session alive across 25s silent prep & 40s monologue
+                            last_activity = time.monotonic()
                         continue
                     if (time.monotonic() - last_activity) >= cfg.idle_timeout_sec:
                         log.info(
@@ -512,6 +603,7 @@ async def run_live_session(
                 if exc and not isinstance(exc, asyncio.CancelledError):
                     raise exc
     finally:
+        pte_drill.reset()
         if timer_manager is not None:
             timer_manager.set_active_speaker(None)
         await speaker.close()

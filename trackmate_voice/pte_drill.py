@@ -1,0 +1,492 @@
+"""PTE speaking drill state machine, local sentence/topic banks, and timing cues.
+
+Practice-only fluency partner for TrackMate Voice (Gemini 4 Live).
+NEVER states or implies a PTE score, band, or pass/fail judgement — scored
+mocks live in the practice portal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
+
+log = logging.getLogger('trackmate-voice.pte')
+
+VALID_DRILLS = ('repeat_sentence', 'read_aloud', 'describe_image')
+
+NO_SCORING_RULE = (
+    'NEVER state, estimate, or imply a PTE score, band, numeric rating, or pass/fail judgement. '
+    'Give descriptive, encouraging feedback only in 2 to 3 short sentences.'
+)
+
+PORTAL_DISCLAIMER = (
+    'Mention once that this is practice only and scored mocks live in your practice portal.'
+)
+
+# Curated local bank of everyday academic & workplace sentences (strictly 8-14 words each),
+# grouped into 3 tiers so difficulty ramps gently across rounds within a session.
+REPEAT_SENTENCE_BANK: dict[int, tuple[str, ...]] = {
+    1: (
+        'The campus library closes early on Friday afternoons.',
+        'Please submit your project report before Tuesday morning.',
+        'Walking after dinner improves both sleep and focus.',
+        'The new train reduces our commute by fifteen minutes.',
+        'Students must bring identification to the examination hall.',
+        'Our team reviews customer feedback every Monday morning.',
+        'Clear charts make financial trends easier to understand.',
+        'The museum offers free guided tours every Sunday.',
+    ),
+    2: (
+        'Coastal cities are investing heavily in public transport to cut congestion.',
+        'Before signing any contract, finance carefully checks all project delivery milestones.',
+        'Short breaks during study sessions significantly improve long-term memory and focus.',
+        'The annual conference brings together engineers and educators from twelve countries.',
+        'Remote workers use clear agendas to keep virtual meetings short and productive.',
+        'Modern weather forecasts are much more accurate thanks to satellite imaging.',
+        'Local farmers adapted to low rainfall by planting drought-tolerant crops.',
+        'Clear documentation helps new engineers contribute safely during their first week.',
+    ),
+    3: (
+        'Although installation costs remain high, solar panels typically pay for themselves within six years.',
+        'The university committee recommended expanding scholarship funding for part-time students in healthcare fields.',
+        'Careful preparation before an interview lowers nervousness and leads to clearer structured answers.',
+        'Urban planners increasingly design shaded walkways to encourage cycling in warm tropical climates.',
+        'Small improvements in warehouse tracking can prevent costly delays across global supply chains.',
+        'Participants in the nutrition study recorded their daily meals and exercise every evening.',
+        'Despite tight budget limits, the hospital completed its emergency ward renovation before schedule.',
+        'Effective leaders listen carefully to opposing views before finalizing major changes to policy.',
+    ),
+}
+
+# Classic PTE Describe Image topics (bar chart, line graph, pie chart, process, table, photo).
+DESCRIBE_IMAGE_BANK: tuple[dict[str, str], ...] = (
+    {
+        'id': 'commute_bar',
+        'kind': 'bar chart',
+        'prompt': (
+            'A bar chart comparing how residents in a city commute to work across four modes: '
+            'public train at 45 percent, bus at 25 percent, private car at 20 percent, and cycling or walking at 10 percent.'
+        ),
+    },
+    {
+        'id': 'renewables_line',
+        'kind': 'line graph',
+        'prompt': (
+            'A line graph showing renewable electricity generation from 2015 to 2025, where solar rises sharply '
+            'from 5 percent to 32 percent, wind grows steadily from 12 percent to 24 percent, and coal declines from 55 percent to 22 percent.'
+        ),
+    },
+    {
+        'id': 'coffee_process',
+        'kind': 'process diagram',
+        'prompt': (
+            'A five-step process diagram showing how coffee goes from farm to cup: harvesting ripe cherries, '
+            'drying the beans in the sun, roasting at high heat, grinding to size, and brewing with hot water.'
+        ),
+    },
+    {
+        'id': 'household_pie',
+        'kind': 'pie chart',
+        'prompt': (
+            'A pie chart breaking down average monthly household spending: housing at 38 percent, food at 22 percent, '
+            'transport at 15 percent, utilities and internet at 10 percent, healthcare at 8 percent, and leisure at 7 percent.'
+        ),
+    },
+    {
+        'id': 'library_photo',
+        'kind': 'photograph',
+        'prompt': (
+            'A photograph of a bright modern university library with floor-to-ceiling windows, students studying '
+            'in small groups around wooden tables in the foreground, and tall bookshelves stretching across the background.'
+        ),
+    },
+    {
+        'id': 'sleep_table',
+        'kind': 'comparison table',
+        'prompt': (
+            'A table comparing average nightly sleep hours across four age groups: teenagers averaging 7.2 hours, '
+            'adults in their twenties at 6.8 hours, adults in their forties at 6.5 hours, and retirees averaging 7.6 hours.'
+        ),
+    },
+    {
+        'id': 'recycling_process',
+        'kind': 'process diagram',
+        'prompt': (
+            'A four-stage plastic recycling diagram: curbside collection, sorting by plastic type at a facility, '
+            'shredding and washing into clean pellets, and moulding those pellets into new bottles and packaging.'
+        ),
+    },
+    {
+        'id': 'ecommerce_line',
+        'kind': 'line graph',
+        'prompt': (
+            'A line graph tracking online retail share of total shopping from 2018 to 2026: electronics climbing '
+            'from 35 percent to 62 percent, clothing rising from 20 percent to 41 percent, and groceries growing from 6 percent to 19 percent.'
+        ),
+    },
+)
+
+# Regex patterns to detect forbidden PTE score / band / pass-fail judgements in feedback.
+_SCORE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'\b(?:pte\s+)?score\s*(?:is|of|around|about|:)?\s*\d+', re.IGNORECASE),
+    re.compile(r'\b\d{1,2}\s*(?:out of|/)\s*(?:90|100|10|9)\b', re.IGNORECASE),
+    re.compile(r'\bband\s*(?:score\s*)?\d(?:\.\d)?\b', re.IGNORECASE),
+    re.compile(r'\b(?:you\s+)?(?:passed|failed|pass/fail|failing\s+score|passing\s+score)\b', re.IGNORECASE),
+    re.compile(r'\b(?:65|79|50)\+(?=$|\s|[.,!?;])'),
+)
+
+
+def contains_score_language(text: str) -> bool:
+    """Return True if text appears to state or imply a PTE score, band, or pass/fail judgement."""
+    if not text:
+        return False
+    return any(p.search(text) for p in _SCORE_PATTERNS)
+
+
+def normalize_drill_name(raw: str) -> str:
+    """Map spoken drill aliases to canonical drill id, or '' if unspecified."""
+    cleaned = re.sub(r'[^a-z\s]', ' ', (raw or '').lower())
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned or cleaned in ('ask', 'menu', 'choose', 'unspecified', 'none'):
+        return ''
+    if 'repeat' in cleaned or 'sentence' in cleaned or cleaned in ('default', 'rs'):
+        return 'repeat_sentence'
+    if 'read' in cleaned or 'aloud' in cleaned or cleaned == 'ra':
+        return 'read_aloud'
+    if 'describe' in cleaned or 'image' in cleaned or 'chart' in cleaned or 'picture' in cleaned or cleaned == 'di':
+        return 'describe_image'
+    return ''
+
+
+@dataclass(frozen=True)
+class DescribeTimingConfig:
+    prep_sec: float = 25.0
+    speak_sec: float = 40.0
+
+
+class PteDrillManager:
+    """Session-scoped PTE speaking drill state machine and Describe Image timer."""
+
+    def __init__(
+        self,
+        timing: DescribeTimingConfig | None = None,
+        on_cue: Callable[[str], Awaitable[None]] | None = None,
+        wait_for_speech_done: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.timing = timing or DescribeTimingConfig()
+        self._on_cue = on_cue
+        self._wait_for_speech_done = wait_for_speech_done
+
+        self.active: bool = False
+        self.drill_type: str | None = None
+        self.round_num: int = 0
+        self.portal_disclaimer_spoken: bool = False
+        self.current_item: dict[str, Any] | None = None
+        self.describe_phase: str = 'idle'  # idle | prep | speaking
+        self.describe_speak_started_at: float | None = None
+
+        self._used_repeat_ids: set[tuple[int, int]] = set()
+        self._used_image_ids: set[str] = set()
+        self._timer_task: asyncio.Task[None] | None = None
+
+    def set_callbacks(
+        self,
+        on_cue: Callable[[str], Awaitable[None]] | None,
+        wait_for_speech_done: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._on_cue = on_cue
+        self._wait_for_speech_done = wait_for_speech_done
+
+    @property
+    def is_describe_timer_running(self) -> bool:
+        return self.active and self.drill_type == 'describe_image' and self.describe_phase in (
+            'prep',
+            'speaking',
+        )
+
+    def _cancel_timer(self) -> None:
+        if self._timer_task is not None:
+            if not self._timer_task.done():
+                self._timer_task.cancel()
+            self._timer_task = None
+        self.describe_phase = 'idle'
+        self.describe_speak_started_at = None
+
+    def _consume_disclaimer_flag(self) -> bool:
+        if not self.portal_disclaimer_spoken:
+            self.portal_disclaimer_spoken = True
+            return True
+        return False
+
+    def _pick_repeat_sentence(self, round_num: int) -> dict[str, Any]:
+        # Gentle difficulty ramp: rounds 1-2 -> tier 1, 3-4 -> tier 2, 5+ -> tier 3
+        if round_num <= 2:
+            tier = 1
+        elif round_num <= 4:
+            tier = 2
+        else:
+            tier = 3
+
+        pool = REPEAT_SENTENCE_BANK[tier]
+        for idx, sentence in enumerate(pool):
+            key = (tier, idx)
+            if key not in self._used_repeat_ids:
+                self._used_repeat_ids.add(key)
+                return {
+                    'tier': tier,
+                    'sentence': sentence,
+                    'word_count': len(sentence.split()),
+                }
+
+        # Wrap cleanly if all sentences in tier were used
+        self._used_repeat_ids = {k for k in self._used_repeat_ids if k[0] != tier}
+        self._used_repeat_ids.add((tier, 0))
+        sentence = pool[0]
+        return {
+            'tier': tier,
+            'sentence': sentence,
+            'word_count': len(sentence.split()),
+        }
+
+    def _pick_describe_image(self) -> dict[str, str]:
+        for item in DESCRIBE_IMAGE_BANK:
+            if item['id'] not in self._used_image_ids:
+                self._used_image_ids.add(item['id'])
+                return dict(item)
+        self._used_image_ids.clear()
+        first = DESCRIBE_IMAGE_BANK[0]
+        self._used_image_ids.add(first['id'])
+        return dict(first)
+
+    def _schedule_describe_timer(self, round_num: int) -> None:
+        self._cancel_timer()
+        self.describe_phase = 'prep'
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._timer_task = loop.create_task(
+            self._run_describe_timer(round_num),
+            name=f'pte_describe_timer_{round_num}',
+        )
+
+    async def _run_describe_timer(self, round_num: int) -> None:
+        try:
+            if self._wait_for_speech_done is not None:
+                await self._wait_for_speech_done()
+            if not self.active or self.drill_type != 'describe_image' or self.round_num != round_num:
+                return
+
+            log.info('[PTE] Describe Image round %d: %.0fs prep started', round_num, self.timing.prep_sec)
+            await asyncio.sleep(self.timing.prep_sec)
+
+            if not self.active or self.drill_type != 'describe_image' or self.round_num != round_num:
+                return
+
+            self.describe_phase = 'speaking'
+            self.describe_speak_started_at = time.monotonic()
+            log.info('[PTE] Describe Image round %d: prep done -> BEGIN (%.0fs speak window)', round_num, self.timing.speak_sec)
+            if self._on_cue is not None:
+                await self._on_cue(
+                    '[PTE_TIMER_CUE] The 25-second preparation time is finished. '
+                    'Say only "Begin." clearly in English, then stay completely silent while John speaks for up to 40 seconds.'
+                )
+
+            await asyncio.sleep(self.timing.speak_sec)
+
+            if not self.active or self.drill_type != 'describe_image' or self.round_num != round_num:
+                return
+
+            self.describe_phase = 'idle'
+            log.info('[PTE] Describe Image round %d: %.0fs speaking window ended', round_num, self.timing.speak_sec)
+            if self._on_cue is not None:
+                await self._on_cue(
+                    '[PTE_TIMER_CUE] The 40-second speaking window is up. '
+                    'Politely say "Time is up" and give short, descriptive, score-free feedback (2 to 3 sentences) '
+                    'on structure (overview, key details, conclusion), fluency, and whether John filled the time. '
+                    'Then ask if he wants another Describe Image topic or to stop the drill.'
+                )
+        except asyncio.CancelledError:
+            return
+
+    def start_drill(self, drill: str = '') -> dict[str, Any]:
+        """Enter PTE speaking drill mode, either asking which drill or starting one directly."""
+        self._cancel_timer()
+        self.active = True
+        normalized = normalize_drill_name(drill)
+        disclaimer_needed = self._consume_disclaimer_flag()
+
+        if not normalized:
+            self.drill_type = None
+            self.round_num = 0
+            self.current_item = None
+            log.info('[PTE] Drill session opened (awaiting drill choice)')
+            return {
+                'ok': True,
+                'active': True,
+                'drill_type': None,
+                'ask_user_to_choose': True,
+                'options': list(VALID_DRILLS),
+                'default_drill': 'repeat_sentence',
+                'portal_disclaimer_needed': disclaimer_needed,
+                'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
+                'no_scoring_rule': NO_SCORING_RULE,
+                'instructions': (
+                    'Ask John which PTE drill he wants: Repeat Sentence, Read Aloud, or Describe Image '
+                    '(and mention that Repeat Sentence is the default if he has no preference). '
+                    + (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
+                    + 'Once he chooses (or says default/start), call next_pte_item with that drill.'
+                ),
+            }
+
+        self.drill_type = normalized
+        self.round_num = 0
+        return self._build_next_round(disclaimer_needed=disclaimer_needed)
+
+    def next_item(self, drill: str = '') -> dict[str, Any]:
+        """Advance to the next drill round (or switch/default drill if requested)."""
+        normalized = normalize_drill_name(drill)
+        if not self.active:
+            return self.start_drill(normalized or 'repeat_sentence')
+
+        if normalized and normalized != self.drill_type:
+            self.drill_type = normalized
+            self.round_num = 0
+        elif not self.drill_type:
+            self.drill_type = 'repeat_sentence'
+            self.round_num = 0
+
+        disclaimer_needed = self._consume_disclaimer_flag()
+        return self._build_next_round(disclaimer_needed=disclaimer_needed)
+
+    def _build_next_round(self, disclaimer_needed: bool) -> dict[str, Any]:
+        self._cancel_timer()
+        self.round_num += 1
+        drill = self.drill_type or 'repeat_sentence'
+
+        if drill == 'repeat_sentence':
+            item = self._pick_repeat_sentence(self.round_num)
+            self.current_item = item
+            log.info(
+                '[PTE] Repeat Sentence round %d (tier=%d, words=%d)',
+                self.round_num,
+                item['tier'],
+                item['word_count'],
+            )
+            return {
+                'ok': True,
+                'active': True,
+                'drill_type': 'repeat_sentence',
+                'round': self.round_num,
+                'difficulty_tier': item['tier'],
+                'sentence': item['sentence'],
+                'word_count': item['word_count'],
+                'portal_disclaimer_needed': disclaimer_needed,
+                'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
+                'no_scoring_rule': NO_SCORING_RULE,
+                'instructions': (
+                    (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
+                    + f"Speak ONLY this exact sentence once at a natural steady pace, then wait silently for John to repeat it: \"{item['sentence']}\". "
+                    'After John repeats it, give 2 to 3 short sentences of descriptive feedback: '
+                    'word-level accuracy (exact missed, added, or substituted words compared to the target sentence) '
+                    'and fluency (hesitations, restarts, pacing), then ask if he is ready for the next sentence. '
+                    + NO_SCORING_RULE
+                ),
+            }
+
+        if drill == 'read_aloud':
+            self.current_item = {'round': self.round_num}
+            log.info('[PTE] Read Aloud round %d', self.round_num)
+            return {
+                'ok': True,
+                'active': True,
+                'drill_type': 'read_aloud',
+                'round': self.round_num,
+                'portal_disclaimer_needed': disclaimer_needed,
+                'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
+                'no_scoring_rule': NO_SCORING_RULE,
+                'instructions': (
+                    (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
+                    + 'Invite John to read his sentence from the portal or app aloud whenever he is ready, then listen silently until he finishes. '
+                    'After he reads it, comment in 2 to 3 short sentences ONLY on clarity, pacing, phrasing, '
+                    'and obvious mispronunciations you actually heard — never invent or guess errors you did not clearly hear. '
+                    'Then ask if he wants to read another sentence or stop the drill. '
+                    + NO_SCORING_RULE
+                ),
+            }
+
+        # describe_image
+        topic = self._pick_describe_image()
+        self.current_item = topic
+        self._schedule_describe_timer(self.round_num)
+        log.info('[PTE] Describe Image round %d (topic=%s)', self.round_num, topic['id'])
+        return {
+            'ok': True,
+            'active': True,
+            'drill_type': 'describe_image',
+            'round': self.round_num,
+            'topic_id': topic['id'],
+            'image_kind': topic['kind'],
+            'topic': topic['prompt'],
+            'prep_seconds': int(self.timing.prep_sec),
+            'speak_seconds': int(self.timing.speak_sec),
+            'portal_disclaimer_needed': disclaimer_needed,
+            'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
+            'no_scoring_rule': NO_SCORING_RULE,
+            'instructions': (
+                (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
+                + f"Present this Describe Image topic briefly: {topic['prompt']} "
+                f"Tell John he has {int(self.timing.prep_sec)} seconds to think and you will stay silent until you say Begin. "
+                'Then stay completely silent during preparation until you receive the [PTE_TIMER_CUE] Begin message '
+                '(unless John explicitly says stop drill). '
+                'Once John finishes speaking (or when [PTE_TIMER_CUE] Time is up arrives), give 2 to 3 short sentences '
+                'of descriptive feedback on structure (overview, key details, conclusion), fluency, and whether he filled the 35 to 40 second window. '
+                + NO_SCORING_RULE
+            ),
+        }
+
+    def finish_describe_speaking(self) -> float | None:
+        """Mark a Describe Image answer completed before timeout; returns elapsed seconds if speaking."""
+        if self.describe_phase != 'speaking':
+            return None
+        elapsed = (
+            time.monotonic() - self.describe_speak_started_at
+            if self.describe_speak_started_at is not None
+            else None
+        )
+        self._cancel_timer()
+        return elapsed
+
+    def stop_drill(self) -> dict[str, Any]:
+        """Exit PTE speaking drill mode cleanly so no drill state leaks into normal chat."""
+        was_active = self.active
+        prev_drill = self.drill_type
+        completed_rounds = self.round_num
+        self.reset()
+        log.info('[PTE] Drill stopped (was_active=%s, prev=%s, rounds=%d)', was_active, prev_drill, completed_rounds)
+        return {
+            'ok': True,
+            'active': False,
+            'was_active': was_active,
+            'previous_drill': prev_drill,
+            'completed_rounds': completed_rounds,
+            'message': (
+                'PTE speaking drill ended cleanly. Return to normal TrackMate companion conversation '
+                'and do not prompt for further drill rounds unless John asks again.'
+            ),
+        }
+
+    def reset(self) -> None:
+        """Clear all drill state and cancel any active Describe Image timer."""
+        self._cancel_timer()
+        self.active = False
+        self.drill_type = None
+        self.round_num = 0
+        self.current_item = None
+        self.describe_phase = 'idle'
+        self.describe_speak_started_at = None

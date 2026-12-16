@@ -22,6 +22,14 @@ from trackmate_voice.live_session import (
     ToolDispatcher,
     build_live_config,
 )
+from trackmate_voice.pte_drill import (
+    DESCRIBE_IMAGE_BANK,
+    REPEAT_SENTENCE_BANK,
+    DescribeTimingConfig,
+    PteDrillManager,
+    contains_score_language,
+    normalize_drill_name,
+)
 from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, WonderEchoParser
 
 
@@ -318,7 +326,7 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertEqual(live_cfg.output_audio_transcription.language_codes, ['en-US'])
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
-        self.assertEqual(len(by_name), 13)
+        self.assertEqual(len(by_name), 16)
         for blocking_tool in (
             'get_status',
             'list_rooms',
@@ -329,8 +337,133 @@ class VoiceUnitTests(unittest.TestCase):
             'set_timer',
             'list_timers',
             'cancel_timer',
+            'start_pte_drill',
+            'next_pte_item',
+            'stop_pte_drill',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
+        for non_blocking_tool in (
+            'go_to_room',
+            'stop_robot',
+            'find_me',
+            'end_conversation',
+        ):
+            self.assertEqual(by_name[non_blocking_tool].behavior, 'NON_BLOCKING')
+
+    def test_pte_drill_entry_exit_ramping_and_no_score_rules(self):
+        # Every curated Repeat Sentence must be strictly 8-14 words
+        for tier, sentences in REPEAT_SENTENCE_BANK.items():
+            self.assertGreaterEqual(len(sentences), 6)
+            for s in sentences:
+                wc = len(s.split())
+                self.assertGreaterEqual(wc, 8, f'tier {tier} too short: {s}')
+                self.assertLessEqual(wc, 14, f'tier {tier} too long: {s}')
+        self.assertGreaterEqual(len(DESCRIBE_IMAGE_BANK), 6)
+
+        # Drill alias normalization
+        self.assertEqual(normalize_drill_name(''), '')
+        self.assertEqual(normalize_drill_name('repeat sentence'), 'repeat_sentence')
+        self.assertEqual(normalize_drill_name('Read Aloud'), 'read_aloud')
+        self.assertEqual(normalize_drill_name('describe image'), 'describe_image')
+
+        mgr = PteDrillManager()
+        # 1. Entry with unspecified drill asks user to choose, defaults to repeat_sentence
+        intro = mgr.start_drill('')
+        self.assertTrue(intro['ok'] and intro['active'])
+        self.assertTrue(intro['ask_user_to_choose'])
+        self.assertEqual(intro['default_drill'], 'repeat_sentence')
+        self.assertTrue(intro['portal_disclaimer_needed'])
+
+        # 2. Defaulting into Repeat Sentence ramps gently across tiers (1 -> 2 -> 3)
+        tiers_seen = []
+        sentences_seen = set()
+        for expected_round in range(1, 6):
+            r = mgr.next_item('')
+            self.assertEqual(r['drill_type'], 'repeat_sentence')
+            self.assertEqual(r['round'], expected_round)
+            self.assertFalse(r['portal_disclaimer_needed'])  # once per session only
+            tiers_seen.append(r['difficulty_tier'])
+            sentences_seen.add(r['sentence'])
+            self.assertIn('NEVER state, estimate, or imply a PTE score', r['no_scoring_rule'])
+            self.assertFalse(contains_score_language(r['sentence']))
+        self.assertEqual(tiers_seen, [1, 1, 2, 2, 3])
+        self.assertEqual(len(sentences_seen), 5)
+
+        # 3. Switch to Read Aloud
+        ra = mgr.next_item('read_aloud')
+        self.assertEqual(ra['drill_type'], 'read_aloud')
+        self.assertEqual(ra['round'], 1)
+        self.assertIn('never invent', ra['instructions'].lower())
+
+        # 4. Exit cleans all state so nothing leaks into normal conversation
+        stopped = mgr.stop_drill()
+        self.assertTrue(stopped['ok'])
+        self.assertFalse(stopped['active'])
+        self.assertFalse(mgr.active)
+        self.assertIsNone(mgr.drill_type)
+        self.assertEqual(mgr.round_num, 0)
+        self.assertIsNone(mgr.current_item)
+        self.assertEqual(mgr.describe_phase, 'idle')
+
+        # 5. Score-language detector sanity checks
+        for bad in (
+            'Your PTE score is 72.',
+            'I would rate that 68 out of 90.',
+            'That sounds like a Band 7.5 answer.',
+            'Great job, you passed!',
+            'That is easily 79+.',
+        ):
+            self.assertTrue(contains_score_language(bad), bad)
+        for good in (
+            'You dropped two words ("early" and "winter") and paused once before "break".',
+            'Clear pronunciation and steady pace throughout — ready for the next sentence?',
+            'Good overview and details, though you wrapped up early before a clear conclusion.',
+        ):
+            self.assertFalse(contains_score_language(good), good)
+
+        # System instruction still pins strict English-only + explicitly forbids PTE scores
+        self.assertIn('NEVER state, estimate, or imply a PTE score', SYSTEM_INSTRUCTION)
+
+    def test_pte_describe_image_timing_cues_and_cancellation(self):
+        async def run_timing():
+            cues: list[str] = []
+
+            async def on_cue(text: str):
+                cues.append(text)
+
+            mgr = PteDrillManager(
+                timing=DescribeTimingConfig(prep_sec=0.04, speak_sec=0.05),
+                on_cue=on_cue,
+            )
+            res = mgr.start_drill('describe_image')
+            self.assertEqual(res['drill_type'], 'describe_image')
+            self.assertEqual(mgr.describe_phase, 'prep')
+            self.assertTrue(mgr.is_describe_timer_running)
+            self.assertEqual(cues, [])
+
+            # After prep_sec, Begin cue fires and phase flips to speaking
+            await asyncio.sleep(0.06)
+            self.assertEqual(len(cues), 1)
+            self.assertIn('Begin', cues[0])
+            self.assertEqual(mgr.describe_phase, 'speaking')
+
+            # After speak_sec, Time-is-up cue fires and phase returns to idle
+            await asyncio.sleep(0.07)
+            self.assertEqual(len(cues), 2)
+            self.assertIn('Time is up', cues[1])
+            self.assertEqual(mgr.describe_phase, 'idle')
+            self.assertFalse(mgr.is_describe_timer_running)
+
+            # Stopping mid-prep cancels timer cleanly (no stray cues)
+            cues.clear()
+            mgr.next_item('describe_image')
+            self.assertEqual(mgr.describe_phase, 'prep')
+            mgr.stop_drill()
+            await asyncio.sleep(0.12)
+            self.assertEqual(cues, [])
+            self.assertFalse(mgr.active)
+
+        asyncio.run(run_timing())
 
 
 if __name__ == '__main__':
