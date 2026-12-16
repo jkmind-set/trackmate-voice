@@ -423,6 +423,31 @@ class VoiceUnitTests(unittest.TestCase):
 
         # System instruction still pins strict English-only + explicitly forbids PTE scores
         self.assertIn('NEVER state, estimate, or imply a PTE score', SYSTEM_INSTRUCTION)
+        self.assertIn('strict English-only (no exceptions)', SYSTEM_INSTRUCTION)
+
+        # Drill entry/exit/switch phrases and bank sentences must NEVER collide with wake phrases
+        for drill_phrase in (
+            'start PTE drill',
+            'PTE practice',
+            'Repeat Sentence',
+            'Read Aloud',
+            'Describe Image',
+            'next sentence',
+            'stop drill',
+            'end drill',
+        ):
+            self.assertEqual(
+                match_wake_phrase(drill_phrase, DEFAULT_VAD_WAKE_PHRASES),
+                '',
+                f'Drill phrase collided with wake word: {drill_phrase}',
+            )
+        for sentences in REPEAT_SENTENCE_BANK.values():
+            for s in sentences:
+                self.assertEqual(
+                    match_wake_phrase(s, DEFAULT_VAD_WAKE_PHRASES),
+                    '',
+                    f'Bank sentence collided with wake word: {s}',
+                )
 
     def test_pte_describe_image_timing_cues_and_cancellation(self):
         async def run_timing():
