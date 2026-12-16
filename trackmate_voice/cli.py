@@ -24,6 +24,7 @@ from .companion import ActiveTimer, TimerManager
 from .config import VoiceConfig
 from .kws_wake import KwsWakeDetector, wait_for_kws_wakeup
 from .live_session import run_live_session
+from .vad_asr_wake import VadAsrWakeDetector, wait_for_vad_asr_wakeup
 from .wakeup import WonderEchoParser, wait_for_wakeup
 
 log = logging.getLogger('trackmate-voice')
@@ -142,19 +143,14 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
     )
 
 
-async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -> str:
-    """Race local sherpa-onnx KWS ('Hello Mate') with WonderEchoPro ('Hello Hiwonder')."""
-    kws_cancel = asyncio.Event()
+async def _race_local_and_wonderecho(cfg: VoiceConfig, local_coro_factory) -> str:
+    """Race a local ALSA wake listener against WonderEchoPro hardware serial wake."""
+    local_cancel = asyncio.Event()
     we_stop = threading.Event()
 
-    async def run_kws() -> str:
-        return await wait_for_kws_wakeup(
-            detector,
-            cfg.alsa_capture_device,
-            cancel_event=kws_cancel,
-        )
-
-    tasks: list[asyncio.Task[str]] = [asyncio.create_task(run_kws(), name='kws')]
+    tasks: list[asyncio.Task[str]] = [
+        asyncio.create_task(local_coro_factory(local_cancel), name='local_wake')
+    ]
 
     if os.path.exists(cfg.wonderecho_port) or os.path.exists('/dev/ttyUSB1'):
         async def run_we() -> str:
@@ -163,7 +159,7 @@ async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -
                 return 'WONDERECHO' if evt is not None else ''
             except Exception as exc:
                 log.warning('WonderEcho fallback unavailable: %s', exc)
-                # Stay pending until KWS completes rather than prematurely ending race.
+                # Stay pending until local wake completes rather than prematurely ending race.
                 while not we_stop.is_set():
                     await asyncio.sleep(0.5)
                 return ''
@@ -171,7 +167,7 @@ async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -
         tasks.append(asyncio.create_task(run_we(), name='wonderecho'))
 
     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    kws_cancel.set()
+    local_cancel.set()
     we_stop.set()
 
     matched = ''
@@ -186,6 +182,69 @@ async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -
             await asyncio.wait_for(t, timeout=2.0)
 
     return matched
+
+
+async def _wait_for_hybrid_wakeup(cfg: VoiceConfig, detector: KwsWakeDetector) -> str:
+    """Race local sherpa-onnx KWS ('Hello Mate') with WonderEchoPro ('Hello Hiwonder')."""
+    return await _race_local_and_wonderecho(
+        cfg,
+        lambda cancel: wait_for_kws_wakeup(detector, cfg.alsa_capture_device, cancel_event=cancel),
+    )
+
+
+async def _wait_for_vad_asr_hybrid_wakeup(cfg: VoiceConfig, detector: VadAsrWakeDetector) -> str:
+    """Race Silero VAD + Moonshine ASR ('Hello Mate') with WonderEchoPro ('Hello Hiwonder')."""
+    return await _race_local_and_wonderecho(
+        cfg,
+        lambda cancel: wait_for_vad_asr_wakeup(detector, cfg.alsa_capture_device, cancel_event=cancel),
+    )
+
+
+async def _mode_vad_asr(cfg: VoiceConfig) -> None:
+    _set_speaker_volume(cfg.alsa_playback_device, cfg.speaker_volume_pct)
+    bridge = TrackMateBridge(
+        bridge_url=cfg.bridge_url,
+        api_token=cfg.bridge_token,
+        camera_snapshot_url=cfg.camera_snapshot_url,
+    )
+    timers = _make_timer_manager(cfg)
+    detector = VadAsrWakeDetector(
+        vad_model_path=cfg.vad_model_path,
+        asr_model_dir=cfg.asr_model_dir,
+        phrases=cfg.wake_words,
+        vad_threshold=cfg.vad_threshold,
+        min_silence_sec=cfg.vad_min_silence_sec,
+        log_transcripts=cfg.vad_log_transcripts,
+    )
+    while True:
+        try:
+            matched = await _wait_for_vad_asr_hybrid_wakeup(cfg, detector)
+            if not matched:
+                await asyncio.sleep(0.5)
+                continue
+            log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
+            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:
+            log.error('VAD-ASR voice loop error: %s', exc)
+            await asyncio.sleep(3.0)
+
+
+async def _mode_test_vad_asr(cfg: VoiceConfig) -> None:
+    detector = VadAsrWakeDetector(
+        vad_model_path=cfg.vad_model_path,
+        asr_model_dir=cfg.asr_model_dir,
+        phrases=cfg.wake_words,
+        vad_threshold=cfg.vad_threshold,
+        min_silence_sec=cfg.vad_min_silence_sec,
+        log_transcripts=True,
+    )
+    log.info('Say one of %s (Ctrl+C to exit)...', cfg.wake_words)
+    while True:
+        matched = await wait_for_vad_asr_wakeup(detector, cfg.alsa_capture_device)
+        if matched:
+            log.info('>>> VAD-ASR MATCHED: %s <<<', matched)
 
 
 async def _mode_kws(cfg: VoiceConfig) -> None:
@@ -259,9 +318,18 @@ def main() -> None:
     p = argparse.ArgumentParser(description='TrackMate Gemini 4 Live onboard voice companion')
     p.add_argument(
         '--mode',
-        choices=('kws', 'wonderecho', 'session', 'test-kws', 'test-audio', 'test-wonderecho'),
-        default='kws',
-        help='kws: local offline wake word (Hello Mate / Hello TrackMate); wonderecho: hardware wake word; session: start immediately.',
+        choices=(
+            'vad-asr',
+            'kws',
+            'wonderecho',
+            'session',
+            'test-vad-asr',
+            'test-kws',
+            'test-audio',
+            'test-wonderecho',
+        ),
+        default='vad-asr',
+        help='vad-asr: Silero VAD + Moonshine ASR offline wake (recommended); kws: legacy Zipformer KWS; wonderecho: hardware wake word; session: start immediately.',
     )
     p.add_argument(
         '--greeting',
@@ -275,14 +343,18 @@ def main() -> None:
         asyncio.run(_mode_test_audio(cfg))
     elif args.mode == 'test-wonderecho':
         asyncio.run(_mode_test_wonderecho(cfg))
+    elif args.mode == 'test-vad-asr':
+        asyncio.run(_mode_test_vad_asr(cfg))
     elif args.mode == 'test-kws':
         asyncio.run(_mode_test_kws(cfg))
     elif args.mode == 'session':
         asyncio.run(_mode_session(cfg, args.greeting))
     elif args.mode == 'wonderecho':
         asyncio.run(_mode_wonderecho(cfg))
-    else:
+    elif args.mode == 'kws':
         asyncio.run(_mode_kws(cfg))
+    else:
+        asyncio.run(_mode_vad_asr(cfg))
 
 
 if __name__ == '__main__':

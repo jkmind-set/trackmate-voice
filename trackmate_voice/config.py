@@ -43,7 +43,26 @@ class VoiceConfig:
     kws_model_dir: str = (
         '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
     )
-    wake_words: tuple[str, ...] = ('HELLO MATE', 'HELLO TRACK MATE', 'HELLO TRACKMATE')
+    vad_model_path: str = '/home/pi/trackmate-voice/models/silero_vad.onnx'
+    asr_model_dir: str = (
+        '/home/pi/trackmate-voice/models/sherpa-onnx-moonshine-base-en-int8'
+    )
+    vad_threshold: float = 0.45
+    vad_min_silence_sec: float = 0.35
+    vad_log_transcripts: bool = False
+    wake_words: tuple[str, ...] = (
+        'HELLO MATE',
+        'HEY MATE',
+        'HALLO MATE',
+        'HELLO TRACKMATE',
+        'HELLO TRACK MATE',
+        'HEY TRACKMATE',
+        'HEY TRACK MATE',
+        'HI TRACKMATE',
+        'HI TRACK MATE',
+        'OK TRACKMATE',
+        'OKAY TRACKMATE',
+    )
     kws_score: float = 2.0
     kws_threshold: float = 0.15
     idle_timeout_sec: float = 45.0
@@ -88,11 +107,23 @@ class VoiceConfig:
                 'TRACKMATE_KWS_MODEL_DIR',
                 '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01',
             ).strip(),
+            vad_model_path=os.environ.get(
+                'TRACKMATE_VAD_MODEL_PATH',
+                '/home/pi/trackmate-voice/models/silero_vad.onnx',
+            ).strip(),
+            asr_model_dir=os.environ.get(
+                'TRACKMATE_ASR_MODEL_DIR',
+                '/home/pi/trackmate-voice/models/sherpa-onnx-moonshine-base-en-int8',
+            ).strip(),
+            vad_threshold=float(os.environ.get('TRACKMATE_VAD_THRESHOLD', '0.45')),
+            vad_min_silence_sec=float(os.environ.get('TRACKMATE_VAD_MIN_SILENCE_SEC', '0.35')),
+            vad_log_transcripts=os.environ.get('TRACKMATE_VAD_LOG_TRANSCRIPTS', '').lower()
+            in ('1', 'true', 'yes'),
             wake_words=tuple(
                 w.strip()
                 for w in os.environ.get(
                     'TRACKMATE_WAKE_WORDS',
-                    'HELLO MATE,HELLO TRACK MATE,HELLO TRACKMATE',
+                    'HELLO MATE,HEY MATE,HALLO MATE,HELLO TRACKMATE,HELLO TRACK MATE,HEY TRACKMATE,HEY TRACK MATE,HI TRACKMATE,HI TRACK MATE,OK TRACKMATE,OKAY TRACKMATE',
                 ).split(',')
                 if w.strip()
             ),

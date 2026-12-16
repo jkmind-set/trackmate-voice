@@ -11,6 +11,11 @@ from trackmate_voice.bridge import TrackMateBridge
 from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
 from trackmate_voice.config import VoiceConfig
 from trackmate_voice.kws_wake import format_keyword_label
+from trackmate_voice.vad_asr_wake import (
+    DEFAULT_VAD_WAKE_PHRASES,
+    match_wake_phrase,
+    normalize_transcript,
+)
 from trackmate_voice.live_session import (
     SYSTEM_INSTRUCTION,
     ToolDispatcher,
@@ -177,6 +182,34 @@ class VoiceUnitTests(unittest.TestCase):
     def test_kws_label_formatting(self):
         self.assertEqual(format_keyword_label('Hello Mate'), 'HELLO_MATE')
         self.assertEqual(format_keyword_label('  hello   track mate! '), 'HELLO_TRACK_MATE')
+
+    def test_vad_asr_wake_phrase_matching(self):
+        self.assertEqual(normalize_transcript('  Hello, Mate!! '), 'hello mate')
+        self.assertEqual(match_wake_phrase('Hello, mate!', DEFAULT_VAD_WAKE_PHRASES), 'HELLO_MATE')
+        self.assertEqual(
+            match_wake_phrase('Hey mate, what is the weather?', DEFAULT_VAD_WAKE_PHRASES),
+            'HEY_MATE',
+        )
+        self.assertEqual(
+            match_wake_phrase('Hello track mate.', DEFAULT_VAD_WAKE_PHRASES),
+            'HELLO_TRACKMATE',
+        )
+        self.assertEqual(
+            match_wake_phrase('Hello TrackMate, go to kitchen', DEFAULT_VAD_WAKE_PHRASES),
+            'HELLO_TRACKMATE',
+        )
+        # Must NOT false-trigger on bare "mate", substrings, or ordinary home chatter
+        for non_wake in (
+            '',
+            'hello',
+            'mate',
+            'checkmate',
+            'classmate',
+            'pass me the tomato please',
+            'we made dinner already',
+            'what time is the meeting',
+        ):
+            self.assertEqual(match_wake_phrase(non_wake, DEFAULT_VAD_WAKE_PHRASES), '', non_wake)
 
     def test_companion_time_rss_and_timers(self):
         self.assertGreater(len(ALARM_CHIME_PCM), 4000)

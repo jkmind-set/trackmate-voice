@@ -2,7 +2,7 @@
 
 Real-time onboard voice + vision companion for **[TrackMate](https://github.com/jkmind-set/trackmate-ros2)** running on the Raspberry Pi 5 host using the **Gemini 4 Live API** (`gemini-4-live`, `google-genai >= 3.2.0`, `v1beta`).
 
-Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero idle API cost via `sherpa-onnx` Keyword Spotter), talk naturally in the **Leda** voice, send him to any mapped room, ask for battery/status, trigger instant **STOP**, or ask *"What do you see?"* using his live Aurora 930 RGB camera.
+Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero idle API cost via **Silero VAD + local Moonshine Base EN ASR**, ~2–4% idle Pi 5 CPU, zero cloud keys or expiration), talk naturally in the **Leda** voice, send him to any mapped room, ask for battery/status, trigger instant **STOP**, or ask *"What do you see?"* using his live Aurora 930 RGB camera.
 
 ---
 
@@ -11,8 +11,8 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 ```text
   USB Mic & Speaker (ALSA card 2 · plughw:2,0)
        │
-       ├── Offline KWS (sherpa-onnx, $0 idle) ──▶ "Hello Mate" / "Hello TrackMate"
-       │                                           └─▶ Opens Gemini 4 Live session
+       ├── Silero VAD (~2% idle CPU) ─▶ Moonshine Base EN ASR ($0, offline)
+       │                                 └─▶ "Hello Mate" / "Hello TrackMate" ─▶ Gemini 4 Live
        ├── arecord 16 kHz PCM ──▶ [Half-Duplex Echo Gate] ──▶ Gemini 4 Live (v1beta, Leda)
        └── aplay   24 kHz PCM ◀────────────────────────────── Gemini 4 Live audio out
                                                                    │
@@ -71,8 +71,11 @@ sudo install -m 0600 -o pi -g pi deploy/voice.env.example /etc/trackmate/voice.e
 # Start an immediate Gemini 4 Live voice session right now
 .venv/bin/python -m trackmate_voice --mode session --greeting "Say a brief hello and introduce yourself."
 
-# Production wake-word loop (zero idle API cost)
-.venv/bin/python -m trackmate_voice --mode wonderecho
+# Bench local Silero VAD + Moonshine ASR wake detection (prints heard bursts + latency)
+.venv/bin/python -m trackmate_voice --mode test-vad-asr
+
+# Production Silero VAD + Moonshine ASR + WonderEchoPro hybrid loop (zero idle API cost)
+.venv/bin/python -m trackmate_voice --mode vad-asr
 ```
 
 ### Run Tests Locally

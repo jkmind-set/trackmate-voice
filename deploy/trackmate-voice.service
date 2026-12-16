@@ -9,7 +9,7 @@ User=pi
 Group=pi
 WorkingDirectory=/home/pi/trackmate-voice
 EnvironmentFile=-/etc/trackmate/voice.env
-ExecStart=/home/pi/trackmate-voice/.venv/bin/python -m trackmate_voice --mode kws
+ExecStart=/home/pi/trackmate-voice/.venv/bin/python -m trackmate_voice --mode vad-asr
 Restart=on-failure
 RestartSec=5
 
