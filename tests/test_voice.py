@@ -228,7 +228,9 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertGreater(lang_idx, 0)
         self.assertGreater(bg_idx, lang_idx)
         self.assertLess(bg_idx, guide_idx)
-        self.assertIn('unless John explicitly asks', SYSTEM_INSTRUCTION)
+        self.assertIn('with no exceptions', SYSTEM_INSTRUCTION)
+        self.assertIn('Never switch languages', SYSTEM_INSTRUCTION)
+        self.assertNotIn('unless', SYSTEM_INSTRUCTION[:guide_idx].lower())
         self.assertIn('stay completely silent', SYSTEM_INSTRUCTION)
 
         # Fake SDK types namespace so build_live_config is verified without network/SDK install
