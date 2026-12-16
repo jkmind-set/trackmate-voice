@@ -27,9 +27,11 @@ from trackmate_voice.pte_drill import (
     REPEAT_SENTENCE_BANK,
     DescribeTimingConfig,
     PteDrillManager,
+    are_phonetically_close,
     compute_repeat_diff,
     contains_score_language,
     normalize_drill_name,
+    reconcile_repeat_diff,
 )
 from trackmate_voice.wakeup import SLEEP_PACKET, WAKEUP_PACKET, WakeEvent, WonderEchoParser
 
@@ -423,7 +425,7 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('early', diff_err['missing_words'])
         self.assertIn({'expected': 'campus', 'heard': 'closest'}, diff_err['substitutions'])
         self.assertIn({'expected': 'afternoons', 'heard': 'afternoon'}, diff_err['substitutions'])
-        self.assertIn('DO NOT call it perfect', diff_err['feedback_guidance'])
+        self.assertIn("DO NOT call it 'perfect'", diff_err['feedback_guidance'])
 
         diff_ok = compute_repeat_diff(sentences_seen[0], sentences_seen[0])
         self.assertTrue(diff_ok['exact_match'])
@@ -443,17 +445,110 @@ class VoiceUnitTests(unittest.TestCase):
                 repeat_audio_evaluator=fake_local_asr,
             )
             # Even if Gemini passed an autocorrected spoken_text matching target,
-            # local Moonshine ASR wins and catches the dropped words.
+            # local Moonshine ASR stays authoritative and catches the dropped words.
             res = await disp.execute(
                 'evaluate_repeat_sentence',
                 {'spoken_text': sentences_seen[0]},
             )
-            self.assertEqual(res['source'], 'local_moonshine_asr')
+            self.assertEqual(res['source'], 'dual_ear_reconciled')
             self.assertFalse(res['exact_match'])
             self.assertIn('early', res['missing_words'])
             self.assertIn('afternoons', res['missing_words'])
 
         asyncio.run(check_local_priority())
+
+    def test_pte_dual_ear_reconciliation_guardrails(self):
+        coastal_target = 'Coastal cities are investing heavily in public transport to cut congestion.'
+        finance_target = 'Before signing any contract, finance carefully checks all project delivery milestones.'
+
+        # Phonetic-closeness helper sanity checks
+        self.assertTrue(are_phonetically_close('coastal', 'postal'))
+        self.assertTrue(are_phonetically_close('coastal', 'costal'))
+        self.assertTrue(are_phonetically_close('congestion', 'condition'))
+        self.assertFalse(are_phonetically_close('milestones', 'contracts'))
+        self.assertFalse(are_phonetically_close('coastal', 'coordinates'))
+        self.assertFalse(are_phonetically_close('campus', 'closest'))
+        self.assertFalse(are_phonetically_close('before', 'by'))
+
+        # 1. coastal -> postal + Gemini correct => clarity tip, not an error
+        r1 = reconcile_repeat_diff(
+            target=coastal_target,
+            moonshine_heard='Postal cities are investing heavily in public transport to cut congestion.',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(r1['exact_match'])
+        self.assertEqual(r1['substitutions'], [])
+        self.assertEqual(r1['missing_words'], [])
+        self.assertEqual(r1['extra_words'], [])
+        self.assertEqual([t['word'] for t in r1['clarity_tips']], ['coastal'])
+
+        # 2. congestion -> condition + Gemini correct => clarity tip, not an error
+        r2 = reconcile_repeat_diff(
+            target=coastal_target,
+            moonshine_heard='Coastal cities are investing heavily in public transport to cut condition.',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(r2['exact_match'])
+        self.assertEqual(r2['substitutions'], [])
+        self.assertEqual([t['word'] for t in r2['clarity_tips']], ['congestion'])
+
+        # 2b. Multiple phonetically close mishearings => capped at 1 clarity tip (the first)
+        r2b = reconcile_repeat_diff(
+            target=coastal_target,
+            moonshine_heard='Costal cities are investing heavily in public transport to cut condition.',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(r2b['exact_match'])
+        self.assertEqual(r2b['substitutions'], [])
+        self.assertEqual(r2b['total_clarity_tips'], 2)
+        self.assertEqual([t['word'] for t in r2b['clarity_tips']], ['coastal'])
+
+        # 3. "contracts" for "milestones" (not phonetically close) => confirmed error EVEN IF Gemini autocorrected
+        r3 = reconcile_repeat_diff(
+            target=finance_target,
+            moonshine_heard='Before signing any contract, finance carefully checks all project delivery contracts.',
+            gemini_heard=finance_target,
+        )
+        self.assertFalse(r3['exact_match'])
+        self.assertEqual(r3['clarity_tips'], [])
+        self.assertIn({'expected': 'milestones', 'heard': 'contracts'}, r3['substitutions'])
+
+        # 4. Missing word with Gemini caption showing full target => confirmed error (never erased)
+        r4 = reconcile_repeat_diff(
+            target=coastal_target,
+            moonshine_heard='Coastal cities are investing heavily to cut congestion.',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(r4['exact_match'])
+        self.assertEqual(r4['clarity_tips'], [])
+        self.assertEqual(r4['missing_words'], ['in', 'public', 'transport'])
+
+        # 5. Reordered words => confirmed error even if Gemini autocorrected
+        r5 = reconcile_repeat_diff(
+            target=coastal_target,
+            moonshine_heard='Coastal cities are heavily investing in public transport to cut congestion.',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(r5['exact_match'])
+        self.assertEqual(r5['clarity_tips'], [])
+        self.assertIn('heavily', r5['confirmed_errors']['reordered_words'])
+        self.assertTrue(r5['missing_words'] and r5['extra_words'])
+
+        # 6. Only clarity tips via PteDrillManager => exact_match=False, no "perfect" praise, no score language
+        mgr = PteDrillManager()
+        mgr.start_drill('repeat_sentence')
+        mgr.current_item = {'tier': 2, 'sentence': coastal_target, 'word_count': 11}
+        ev = mgr.evaluate_repeat(
+            heard='Postal cities are investing heavily in public transport to cut congestion.',
+            source='local_moonshine_asr',
+            gemini_heard=coastal_target,
+        )
+        self.assertFalse(ev['exact_match'])
+        self.assertEqual(ev['substitutions'], [])
+        self.assertEqual([t['word'] for t in ev['clarity_tips']], ['coastal'])
+        self.assertIn("DO NOT call it 'perfect'", ev['feedback_guidance'])
+        self.assertIn("'coastal' came through a bit unclear", ev['feedback_guidance'])
+        self.assertFalse(contains_score_language(ev['clarity_tips'][0]['note']))
 
         # 3. Switch to Read Aloud
         ra = mgr.next_item('read_aloud')

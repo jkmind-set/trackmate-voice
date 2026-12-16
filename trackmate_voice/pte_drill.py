@@ -154,6 +154,160 @@ def _norm_words(text: str) -> list[str]:
     return [w.strip("'") for w in cleaned.split() if w.strip("'")]
 
 
+def _levenshtein(a: str, b: str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = curr
+    return prev[-1]
+
+
+def _phonetic_skeleton(word: str) -> str:
+    """Fold English voicing/digraph confusions into a coarse consonant skeleton."""
+    w = re.sub(r'[^a-z]', '', (word or '').lower())
+    w = w.replace('tion', 'xn').replace('sion', 'xn')
+    w = w.replace('ph', 'f').replace('ck', 'k').replace('ch', 'x').replace('sh', 'x')
+    w = re.sub(r'c(?=[eiy])', 's', w)
+    w = re.sub(r'g(?=[eiy])', 'j', w)
+    w = w.replace('c', 'k').replace('q', 'k').replace('z', 's')
+    w = w.translate(str.maketrans('bdgv', 'ptkf'))
+    cons = re.sub(r'[aeiouy]', '', w)
+    return re.sub(r'(.)\1+', r'\1', cons)
+
+
+def are_phonetically_close(expected: str, heard: str) -> bool:
+    """Deterministic phonetic-closeness test for single-word acoustic near-misses.
+
+    Designed to catch room-distance consonant/voicing confusions (e.g. coastal/postal,
+    coastal/costal, congestion/condition, cut/gut) while strictly rejecting real word
+    substitutions (milestones/contracts, campus/closest, before/by, coastal/coordinates).
+    """
+    a = re.sub(r'[^a-z]', '', (expected or '').lower())
+    b = re.sub(r'[^a-z]', '', (heard or '').lower())
+    if not a or not b or a == b:
+        return False
+    max_len = max(len(a), len(b))
+    if abs(len(a) - len(b)) > max(2, max_len // 3):
+        return False
+
+    char_dist = _levenshtein(a, b)
+    char_sim = difflib.SequenceMatcher(None, a, b).ratio()
+    skel_a = _phonetic_skeleton(a)
+    skel_b = _phonetic_skeleton(b)
+    skel_dist = _levenshtein(skel_a, skel_b)
+    skel_sim = difflib.SequenceMatcher(None, skel_a, skel_b).ratio() if (skel_a or skel_b) else 0.0
+
+    if max_len <= 4:
+        return (char_dist == 1) or (skel_a == skel_b and len(skel_a) >= 2)
+    return (char_sim >= 0.65) and (skel_dist <= 1 or skel_sim >= 0.70)
+
+
+def reconcile_repeat_diff(
+    target: str,
+    moonshine_heard: str,
+    gemini_heard: str = '',
+) -> dict[str, Any]:
+    """Deterministically reconcile local Moonshine ASR (authoritative) with Gemini's spoken_text.
+
+    Guardrail:
+    - Missing, extra, reordered words, and non-phonetically-close substitutions are ALWAYS
+      confirmed errors (Moonshine stays authoritative; Gemini's context-conditioned caption
+      cannot erase them).
+    - A single-word substitution is softened to a clarity tip ONLY when BOTH:
+      (a) Moonshine's word is phonetically close to the target word, AND
+      (b) Gemini's spoken_text matched the exact target word at that target position.
+    - Clarity tips returned to Gemini are capped at 1 (the first) so feedback stays short.
+    - exact_match stays False unless BOTH confirmed errors and all clarity tips are empty.
+    """
+    target_words = _norm_words(target)
+    moon_words = _norm_words(moonshine_heard)
+    gem_words = _norm_words(gemini_heard)
+
+    # Exact target indices that Gemini's spoken_text matched cleanly
+    gemini_matched_indices: set[int] = set()
+    if gem_words:
+        gem_matcher = difflib.SequenceMatcher(a=target_words, b=gem_words)
+        for tag, i1, i2, _j1, _j2 in gem_matcher.get_opcodes():
+            if tag == 'equal':
+                gemini_matched_indices.update(range(i1, i2))
+
+    matcher = difflib.SequenceMatcher(a=target_words, b=moon_words)
+    missing: list[str] = []
+    extra: list[str] = []
+    substitutions: list[dict[str, str]] = []
+    all_clarity_tips: list[dict[str, str]] = []
+    matched = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            matched += i2 - i1
+        elif tag == 'delete':
+            missing.extend(target_words[i1:i2])
+        elif tag == 'insert':
+            extra.extend(moon_words[j1:j2])
+        elif tag == 'replace':
+            t_chunk = target_words[i1:i2]
+            h_chunk = moon_words[j1:j2]
+            # Narrow clarity-tip exception: single-word substitution only
+            if (
+                len(t_chunk) == 1
+                and len(h_chunk) == 1
+                and i1 in gemini_matched_indices
+                and are_phonetically_close(t_chunk[0], h_chunk[0])
+            ):
+                all_clarity_tips.append(
+                    {
+                        'word': t_chunk[0],
+                        'note': f"'{t_chunk[0]}' came through a bit unclear at this distance",
+                    }
+                )
+                continue
+
+            pair_n = min(len(t_chunk), len(h_chunk))
+            for k in range(pair_n):
+                substitutions.append({'expected': t_chunk[k], 'heard': h_chunk[k]})
+            if len(t_chunk) > pair_n:
+                missing.extend(t_chunk[pair_n:])
+            if len(h_chunk) > pair_n:
+                extra.extend(h_chunk[pair_n:])
+
+    # Detect reordered words cleanly (words present in both missing and extra)
+    missing_set = set(missing)
+    reordered = sorted(missing_set.intersection(extra))
+
+    has_confirmed_errors = bool(missing or extra or substitutions)
+    has_clarity_tips = bool(all_clarity_tips)
+    exact_match = bool(target_words) and not has_confirmed_errors and not has_clarity_tips
+    capped_tips = all_clarity_tips[:1]
+
+    return {
+        'ok': True,
+        'source': 'dual_ear_reconciled',
+        'target': target,
+        'moonshine_heard': moonshine_heard,
+        'gemini_heard': gemini_heard,
+        'heard': moonshine_heard,
+        'exact_match': exact_match,
+        'matched_words': matched,
+        'total_words': len(target_words),
+        'confirmed_errors': {
+            'missing_words': missing,
+            'extra_words': extra,
+            'substitutions': substitutions,
+            'reordered_words': reordered,
+        },
+        'missing_words': missing,
+        'extra_words': extra,
+        'substitutions': substitutions,
+        'clarity_tips': capped_tips,
+        'total_clarity_tips': len(all_clarity_tips),
+    }
+
+
 def compute_repeat_diff(target: str, heard: str, source: str = 'live_transcript') -> dict[str, Any]:
     """Compute exact deterministic word-level diff between target and heard Repeat Sentence."""
     target_words = _norm_words(target)
@@ -588,24 +742,70 @@ class PteDrillManager:
             ),
         }
 
-    def evaluate_repeat(self, heard: str, source: str = 'live_transcript') -> dict[str, Any]:
+    def evaluate_repeat(
+        self,
+        heard: str,
+        source: str = 'live_transcript',
+        gemini_heard: str = '',
+    ) -> dict[str, Any]:
         """Deterministically evaluate a Repeat Sentence attempt against the active sentence."""
         if not self.active or self.drill_type != 'repeat_sentence' or not self.current_item:
             return {'ok': False, 'error': 'No active Repeat Sentence item to evaluate.'}
         target = str(self.current_item.get('sentence', ''))
-        diff = compute_repeat_diff(target, heard, source=source)
+
+        if source == 'local_moonshine_asr':
+            diff = reconcile_repeat_diff(
+                target=target,
+                moonshine_heard=heard,
+                gemini_heard=gemini_heard,
+            )
+        else:
+            diff = compute_repeat_diff(target, heard, source=source)
+            diff['confirmed_errors'] = {
+                'missing_words': diff['missing_words'],
+                'extra_words': diff['extra_words'],
+                'substitutions': diff['substitutions'],
+                'reordered_words': sorted(set(diff['missing_words']).intersection(diff['extra_words'])),
+            }
+            diff['clarity_tips'] = []
+            diff['total_clarity_tips'] = 0
+
         diff['round'] = self.round_num
         diff['no_scoring_rule'] = NO_SCORING_RULE
+
+        has_errors = bool(
+            diff['missing_words'] or diff['extra_words'] or diff['substitutions']
+        )
+        has_tips = bool(diff['clarity_tips'])
+
         if diff['exact_match']:
             diff['feedback_guidance'] = (
                 'Exact word match! Praise accuracy and comment briefly on pacing/fluency in 2 short sentences, '
                 'then ask if John is ready for the next sentence. ' + NO_SCORING_RULE
             )
-        else:
+        elif not has_errors and has_tips:
+            tip_word = diff['clarity_tips'][0]['word']
             diff['feedback_guidance'] = (
-                'NOT an exact match — DO NOT call it perfect or say John nailed it. '
-                'Report ONLY the exact missing_words, substitutions, and extra_words above plus a brief fluency note in 2 to 3 short sentences, '
-                'then ask if he wants to retry this sentence or move to the next one. ' + NO_SCORING_RULE
+                f"Very close, NOT an exact match — DO NOT call it 'perfect' or say 'you nailed it'. "
+                f"There are NO confirmed word errors; report ONLY this articulation/clarity tip: "
+                f"'{tip_word}' came through a bit unclear at this distance — NEVER claim John said a different word. "
+                'Keep it to 2 short sentences and ask if he wants to retry or move to the next sentence. '
+                + NO_SCORING_RULE
+            )
+        else:
+            tip_clause = ''
+            if has_tips:
+                tip_word = diff['clarity_tips'][0]['word']
+                tip_clause = (
+                    f" You may also briefly note that '{tip_word}' sounded slightly unclear at this distance "
+                    '(never say he substituted another word for it).'
+                )
+            diff['feedback_guidance'] = (
+                "Confirmed word error(s) — DO NOT call it 'perfect' or say 'you nailed it'. "
+                'Report ONLY the exact confirmed_errors (missing_words, substitutions, extra_words) plus a brief fluency note in 2 to 3 short sentences.'
+                + tip_clause
+                + ' Then ask if he wants to retry this sentence or move to the next one. '
+                + NO_SCORING_RULE
             )
         return diff
 

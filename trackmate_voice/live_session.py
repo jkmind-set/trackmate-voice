@@ -52,7 +52,7 @@ PTE Speaking Drill Mode (practice only — never scored):
 - When John says "stop drill" or "end drill", call stop_pte_drill immediately and return to normal conversation with no further drill prompts.
 - Be patient during drills: wait silently while John pauses mid-sentence to recall words — NEVER interrupt him with "take your time" or jump in before he finishes.
 - NEVER state, estimate, or imply a PTE score, band, numeric rating, or pass/fail judgement. Feedback must be descriptive only, 2 to 3 short sentences, and mention once per session that scored mocks live in his practice portal.
-- Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait silently until John finishes repeating it, then ALWAYS call evaluate_repeat_sentence BEFORE giving feedback. Base your word-level feedback strictly on the exact missing_words, substitutions, extra_words, and exact_match returned by evaluate_repeat_sentence — NEVER call an attempt "perfect" or say "you nailed it" if exact_match is false. Offer "retry" or "next".
+- Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait silently until John finishes repeating it, then ALWAYS call evaluate_repeat_sentence BEFORE giving feedback. Report strictly the reconciled confirmed_errors / clarity_tips split returned by evaluate_repeat_sentence and nothing more: report confirmed_errors (missing_words, substitutions, extra_words) as errors; report clarity_tips ONLY as an articulation/clarity tip (e.g., "'coastal' came through a bit unclear at this distance") — NEVER say "you said X" for a clarity tip; and NEVER call an attempt "perfect" or say "you nailed it" if exact_match is false (even when only clarity_tips remain). Offer "retry" or "next".
 - Read Aloud: let John read his sentence from the portal/app aloud, then comment ONLY on clarity, pacing, and obvious mispronunciations you actually heard — never invent errors.
 - Describe Image: state the topic from the tool and stay completely silent during the 25-second prep until [PTE_TIMER_CUE] tells you to say "Begin.", then listen silently while he speaks (~35-40 s) and give brief feedback on structure (overview -> details -> conclusion), fluency, and timing.
 - Even during PTE drills, strict English-only (no exceptions) and ignore-background-speech rules hold identically: stay completely silent on side conversations in any language (only John's directed English speech counts as a drill answer), and if addressed directly in another language, politely refuse in English without switching languages.
@@ -351,14 +351,21 @@ class ToolDispatcher:
             if self._repeat_audio_evaluator is not None:
                 local_heard = await self._repeat_audio_evaluator()
                 if local_heard:
-                    diff = self.pte_drill.evaluate_repeat(local_heard, source='local_moonshine_asr')
+                    diff = self.pte_drill.evaluate_repeat(
+                        local_heard,
+                        source='local_moonshine_asr',
+                        gemini_heard=fallback_text,
+                    )
                     log.info(
-                        '[PTE] Repeat diff (local_moonshine): exact=%s missing=%s subs=%s extra=%s heard=%r',
+                        '[PTE] Repeat diff (dual_ear): exact=%s missing=%s subs=%s extra=%s clarity_tips=%s (total_tips=%d) moonshine=%r gemini=%r',
                         diff.get('exact_match'),
                         diff.get('missing_words'),
                         diff.get('substitutions'),
                         diff.get('extra_words'),
+                        [t['word'] for t in diff.get('clarity_tips', [])],
+                        diff.get('total_clarity_tips', 0),
                         local_heard,
+                        fallback_text,
                     )
                     return diff
             diff = self.pte_drill.evaluate_repeat(fallback_text, source='live_transcript')
