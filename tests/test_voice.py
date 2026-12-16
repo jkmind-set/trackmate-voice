@@ -27,6 +27,7 @@ from trackmate_voice.pte_drill import (
     REPEAT_SENTENCE_BANK,
     DescribeTimingConfig,
     PteDrillManager,
+    compute_repeat_diff,
     contains_score_language,
     normalize_drill_name,
 )
@@ -313,6 +314,9 @@ class VoiceUnitTests(unittest.TestCase):
             Part=lambda **kw: _FakeObj(**kw),
             Content=lambda **kw: _FakeObj(**kw),
             AudioTranscriptionConfig=lambda **kw: _FakeObj(**kw),
+            EndSensitivity=SimpleNamespace(END_SENSITIVITY_LOW='END_SENSITIVITY_LOW'),
+            AutomaticActivityDetection=lambda **kw: _FakeObj(**kw),
+            RealtimeInputConfig=lambda **kw: _FakeObj(**kw),
             LiveConnectConfig=lambda **kw: _FakeObj(**kw),
         )
         cfg = VoiceConfig(gemini_api_key='fake-key')
@@ -324,9 +328,17 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertEqual(live_cfg.speech_config.language_code, 'en-US')
         self.assertEqual(live_cfg.input_audio_transcription.language_codes, ['en-SG', 'en-US'])
         self.assertEqual(live_cfg.output_audio_transcription.language_codes, ['en-US'])
+        self.assertEqual(
+            live_cfg.realtime_input_config.automatic_activity_detection.end_of_speech_sensitivity,
+            'END_SENSITIVITY_LOW',
+        )
+        self.assertEqual(
+            live_cfg.realtime_input_config.automatic_activity_detection.silence_duration_ms,
+            1400,
+        )
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
-        self.assertEqual(len(by_name), 16)
+        self.assertEqual(len(by_name), 18)
         for blocking_tool in (
             'get_status',
             'list_rooms',
@@ -339,6 +351,8 @@ class VoiceUnitTests(unittest.TestCase):
             'cancel_timer',
             'start_pte_drill',
             'next_pte_item',
+            'retry_pte_item',
+            'evaluate_repeat_sentence',
             'stop_pte_drill',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
@@ -376,18 +390,70 @@ class VoiceUnitTests(unittest.TestCase):
 
         # 2. Defaulting into Repeat Sentence ramps gently across tiers (1 -> 2 -> 3)
         tiers_seen = []
-        sentences_seen = set()
+        sentences_seen = []
         for expected_round in range(1, 6):
             r = mgr.next_item('')
             self.assertEqual(r['drill_type'], 'repeat_sentence')
             self.assertEqual(r['round'], expected_round)
             self.assertFalse(r['portal_disclaimer_needed'])  # once per session only
             tiers_seen.append(r['difficulty_tier'])
-            sentences_seen.add(r['sentence'])
+            sentences_seen.append(r['sentence'])
             self.assertIn('NEVER state, estimate, or imply a PTE score', r['no_scoring_rule'])
             self.assertFalse(contains_score_language(r['sentence']))
         self.assertEqual(tiers_seen, [1, 1, 2, 2, 3])
-        self.assertEqual(len(sentences_seen), 5)
+        self.assertEqual(len(set(sentences_seen)), 5)
+
+        # 2b. Retry current, previous, and first WITHOUT advancing
+        r_cur = mgr.retry_item('current')
+        self.assertTrue(r_cur['ok'] and r_cur['is_retry'])
+        self.assertEqual(r_cur['sentence'], sentences_seen[-1])
+        self.assertEqual(mgr.round_num, 5)
+
+        r_prev = mgr.retry_item('previous')
+        self.assertEqual(r_prev['sentence'], sentences_seen[-2])
+        self.assertEqual(mgr.round_num, 5)
+
+        r_first = mgr.retry_item('first')
+        self.assertEqual(r_first['sentence'], sentences_seen[0])
+        self.assertEqual(mgr.round_num, 5)
+
+        # 2c. Deterministic word-level Repeat Sentence diff
+        diff_err = mgr.evaluate_repeat('The closest library closes. On Friday afternoon.')
+        self.assertFalse(diff_err['exact_match'])
+        self.assertIn('early', diff_err['missing_words'])
+        self.assertIn({'expected': 'campus', 'heard': 'closest'}, diff_err['substitutions'])
+        self.assertIn({'expected': 'afternoons', 'heard': 'afternoon'}, diff_err['substitutions'])
+        self.assertIn('DO NOT call it perfect', diff_err['feedback_guidance'])
+
+        diff_ok = compute_repeat_diff(sentences_seen[0], sentences_seen[0])
+        self.assertTrue(diff_ok['exact_match'])
+        self.assertEqual(diff_ok['missing_words'], [])
+        self.assertEqual(diff_ok['substitutions'], [])
+
+        # 2d. ToolDispatcher prefers unbiased local ASR evaluator over biased spoken_text
+        async def check_local_priority():
+            bridge = TrackMateBridge(bridge_url='http://127.0.0.1:1', api_token='')
+
+            async def fake_local_asr():
+                return 'The campus library closes on Friday.'
+
+            disp = ToolDispatcher(
+                bridge,
+                pte_drill=mgr,
+                repeat_audio_evaluator=fake_local_asr,
+            )
+            # Even if Gemini passed an autocorrected spoken_text matching target,
+            # local Moonshine ASR wins and catches the dropped words.
+            res = await disp.execute(
+                'evaluate_repeat_sentence',
+                {'spoken_text': sentences_seen[0]},
+            )
+            self.assertEqual(res['source'], 'local_moonshine_asr')
+            self.assertFalse(res['exact_match'])
+            self.assertIn('early', res['missing_words'])
+            self.assertIn('afternoons', res['missing_words'])
+
+        asyncio.run(check_local_priority())
 
         # 3. Switch to Read Aloud
         ra = mgr.next_item('read_aloud')

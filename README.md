@@ -42,7 +42,7 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 | `look_around` | Grabs a single JPEG from `:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image` and injects it into the live session's video input on demand (zero continuous video token cost) |
 | `get_weather` / `get_news` / `get_time` | Live Open-Meteo weather, Google News RSS headlines, and local clock (`BLOCKING`) |
 | `set_timer` / `list_timers` / `cancel_timer` | Local countdown timers that ring on TrackMate's speaker (`BLOCKING`, persists across standby) |
-| `start_pte_drill` / `next_pte_item` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
+| `start_pte_drill` / `next_pte_item` / `retry_pte_item` / `evaluate_repeat_sentence` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence with unbiased local Moonshine word-diff + retry/go-back, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
 | `end_conversation` | Cleanly closes the live session after saying goodbye |
 
 ---
@@ -55,7 +55,7 @@ During any normal Gemini Live voice session, say **"start PTE drill"** or **"PTE
   1. **Repeat Sentence** — TrackMate reads one curated 8–14 word sentence (gently ramping across 3 difficulty tiers), waits for you to repeat it, gives brief word-level accuracy + fluency feedback, and offers the next sentence.
   2. **Read Aloud check** — Read a sentence from your practice portal/app aloud; TrackMate comments only on clarity, pacing, and obvious mispronunciations it actually heard (never invents errors).
   3. **Describe Image structure** — TrackMate presents a chart/diagram/photo topic, enforces **25 seconds** of silent prep before chiming & saying **"Begin."**, listens for **35–40 seconds**, then gives brief feedback on structure (overview → details → conclusion), fluency, and timing.
-- **Next / switch**: say *"next sentence"*, *"another topic"*, or *"switch to Describe Image"*.
+- **Retry / next / switch**: say *"retry"*, *"repeat that"*, *"go back to the first one"* to re-attempt the exact sentence without advancing, or *"next sentence"* / *"switch to Describe Image"* to move on.
 - **Exit cleanly**: say **"stop drill"** or **"end drill"** to return to normal TrackMate conversation (all drill state and timers clear immediately; normal 45 s idle close and `end_conversation` still apply).
 - **No-scoring boundary**: TrackMate is a fluency practice partner only — it **never states or implies a PTE score, band, or pass/fail judgement**, and reminds you once per session that scored mocks live in your practice portal.
 

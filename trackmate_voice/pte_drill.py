@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import logging
 import re
 import time
@@ -148,6 +149,55 @@ def contains_score_language(text: str) -> bool:
     return any(p.search(text) for p in _SCORE_PATTERNS)
 
 
+def _norm_words(text: str) -> list[str]:
+    cleaned = re.sub(r"[^a-z0-9'\s]", ' ', (text or '').lower())
+    return [w.strip("'") for w in cleaned.split() if w.strip("'")]
+
+
+def compute_repeat_diff(target: str, heard: str, source: str = 'live_transcript') -> dict[str, Any]:
+    """Compute exact deterministic word-level diff between target and heard Repeat Sentence."""
+    target_words = _norm_words(target)
+    heard_words = _norm_words(heard)
+    matcher = difflib.SequenceMatcher(a=target_words, b=heard_words)
+
+    missing: list[str] = []
+    extra: list[str] = []
+    substitutions: list[dict[str, str]] = []
+    matched = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            matched += i2 - i1
+        elif tag == 'delete':
+            missing.extend(target_words[i1:i2])
+        elif tag == 'insert':
+            extra.extend(heard_words[j1:j2])
+        elif tag == 'replace':
+            t_chunk = target_words[i1:i2]
+            h_chunk = heard_words[j1:j2]
+            pair_n = min(len(t_chunk), len(h_chunk))
+            for k in range(pair_n):
+                substitutions.append({'expected': t_chunk[k], 'heard': h_chunk[k]})
+            if len(t_chunk) > pair_n:
+                missing.extend(t_chunk[pair_n:])
+            if len(h_chunk) > pair_n:
+                extra.extend(h_chunk[pair_n:])
+
+    exact_match = bool(target_words) and target_words == heard_words
+    return {
+        'ok': True,
+        'source': source,
+        'target': target,
+        'heard': heard,
+        'exact_match': exact_match,
+        'matched_words': matched,
+        'total_words': len(target_words),
+        'missing_words': missing,
+        'extra_words': extra,
+        'substitutions': substitutions,
+    }
+
+
 def normalize_drill_name(raw: str) -> str:
     """Map spoken drill aliases to canonical drill id, or '' if unspecified."""
     cleaned = re.sub(r'[^a-z\s]', ' ', (raw or '').lower())
@@ -192,6 +242,7 @@ class PteDrillManager:
 
         self._used_repeat_ids: set[tuple[int, int]] = set()
         self._used_image_ids: set[str] = set()
+        self.history: list[dict[str, Any]] = []
         self._timer_task: asyncio.Task[None] | None = None
 
     def set_callbacks(
@@ -372,32 +423,25 @@ class PteDrillManager:
         if drill == 'repeat_sentence':
             item = self._pick_repeat_sentence(self.round_num)
             self.current_item = item
+            self.history.append(
+                {
+                    'round': self.round_num,
+                    'drill_type': 'repeat_sentence',
+                    'item': dict(item),
+                }
+            )
             log.info(
                 '[PTE] Repeat Sentence round %d (tier=%d, words=%d)',
                 self.round_num,
                 item['tier'],
                 item['word_count'],
             )
-            return {
-                'ok': True,
-                'active': True,
-                'drill_type': 'repeat_sentence',
-                'round': self.round_num,
-                'difficulty_tier': item['tier'],
-                'sentence': item['sentence'],
-                'word_count': item['word_count'],
-                'portal_disclaimer_needed': disclaimer_needed,
-                'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
-                'no_scoring_rule': NO_SCORING_RULE,
-                'instructions': (
-                    (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
-                    + f"Speak ONLY this exact sentence once at a natural steady pace, then wait silently for John to repeat it: \"{item['sentence']}\". "
-                    'After John repeats it, give 2 to 3 short sentences of descriptive feedback: '
-                    'word-level accuracy (exact missed, added, or substituted words compared to the target sentence) '
-                    'and fluency (hesitations, restarts, pacing), then ask if he is ready for the next sentence. '
-                    + NO_SCORING_RULE
-                ),
-            }
+            return self._repeat_sentence_payload(
+                item=item,
+                round_num=self.round_num,
+                disclaimer_needed=disclaimer_needed,
+                is_retry=False,
+            )
 
         if drill == 'read_aloud':
             self.current_item = {'round': self.round_num}
@@ -423,6 +467,13 @@ class PteDrillManager:
         # describe_image
         topic = self._pick_describe_image()
         self.current_item = topic
+        self.history.append(
+            {
+                'round': self.round_num,
+                'drill_type': 'describe_image',
+                'item': dict(topic),
+            }
+        )
         self._schedule_describe_timer(self.round_num)
         log.info('[PTE] Describe Image round %d (topic=%s)', self.round_num, topic['id'])
         return {
@@ -449,6 +500,114 @@ class PteDrillManager:
                 + NO_SCORING_RULE
             ),
         }
+
+    def _repeat_sentence_payload(
+        self,
+        item: dict[str, Any],
+        round_num: int,
+        disclaimer_needed: bool,
+        is_retry: bool,
+    ) -> dict[str, Any]:
+        lead = 'Retrying that exact sentence. ' if is_retry else ''
+        return {
+            'ok': True,
+            'active': True,
+            'drill_type': 'repeat_sentence',
+            'round': round_num,
+            'is_retry': is_retry,
+            'difficulty_tier': item['tier'],
+            'sentence': item['sentence'],
+            'word_count': item['word_count'],
+            'portal_disclaimer_needed': disclaimer_needed,
+            'portal_disclaimer': PORTAL_DISCLAIMER if disclaimer_needed else '',
+            'no_scoring_rule': NO_SCORING_RULE,
+            'instructions': (
+                (f'{PORTAL_DISCLAIMER} ' if disclaimer_needed else '')
+                + lead
+                + f"Speak ONLY this exact sentence once at a natural steady pace, then wait patiently and silently until John finishes repeating it (do NOT interrupt mid-sentence): \"{item['sentence']}\". "
+                'After John finishes repeating it, ALWAYS call evaluate_repeat_sentence BEFORE giving feedback, and base your 2 to 3 short sentences of feedback strictly on the returned word diff (NEVER say perfect if exact_match is false). '
+                'Mention he can say "retry" to try the same sentence again or "next" to move on. '
+                + NO_SCORING_RULE
+            ),
+        }
+
+    def retry_item(self, which: str = 'current') -> dict[str, Any]:
+        """Re-serve the current, previous, first, or numbered item without advancing."""
+        if not self.active or not self.history:
+            return {
+                'ok': False,
+                'error': 'No active PTE drill item to retry yet. Call start_pte_drill first.',
+            }
+
+        key = (which or 'current').strip().lower()
+        chosen = self.history[-1]
+        if key in ('first', '1', 'round 1'):
+            chosen = self.history[0]
+        elif key in ('previous', 'prev', 'before', 'last failed', 'earlier'):
+            chosen = self.history[-2] if len(self.history) >= 2 else self.history[-1]
+        elif key.isdigit():
+            idx = int(key) - 1
+            if 0 <= idx < len(self.history):
+                chosen = self.history[idx]
+
+        drill = chosen['drill_type']
+        item = dict(chosen['item'])
+        round_num = int(chosen['round'])
+        self.drill_type = drill
+        self.current_item = item
+        self._cancel_timer()
+
+        if drill == 'repeat_sentence':
+            log.info('[PTE] Retrying Repeat Sentence round %d (which=%r)', round_num, which)
+            return self._repeat_sentence_payload(
+                item=item,
+                round_num=round_num,
+                disclaimer_needed=False,
+                is_retry=True,
+            )
+
+        # Describe Image retry
+        self._schedule_describe_timer(round_num)
+        log.info('[PTE] Retrying Describe Image round %d (topic=%s)', round_num, item.get('id'))
+        return {
+            'ok': True,
+            'active': True,
+            'drill_type': 'describe_image',
+            'round': round_num,
+            'is_retry': True,
+            'topic_id': item['id'],
+            'image_kind': item['kind'],
+            'topic': item['prompt'],
+            'prep_seconds': int(self.timing.prep_sec),
+            'speak_seconds': int(self.timing.speak_sec),
+            'no_scoring_rule': NO_SCORING_RULE,
+            'instructions': (
+                f"Retrying this Describe Image topic: {item['prompt']} "
+                f"Tell John he has {int(self.timing.prep_sec)} seconds to think and stay silent until [PTE_TIMER_CUE] Begin. "
+                + NO_SCORING_RULE
+            ),
+        }
+
+    def evaluate_repeat(self, heard: str, source: str = 'live_transcript') -> dict[str, Any]:
+        """Deterministically evaluate a Repeat Sentence attempt against the active sentence."""
+        if not self.active or self.drill_type != 'repeat_sentence' or not self.current_item:
+            return {'ok': False, 'error': 'No active Repeat Sentence item to evaluate.'}
+        target = str(self.current_item.get('sentence', ''))
+        diff = compute_repeat_diff(target, heard, source=source)
+        diff['round'] = self.round_num
+        diff['no_scoring_rule'] = NO_SCORING_RULE
+        if diff['exact_match']:
+            diff['feedback_guidance'] = (
+                'Exact word match! Praise accuracy and comment briefly on pacing/fluency in 2 short sentences, '
+                'then ask if John is ready for the next sentence. ' + NO_SCORING_RULE
+            )
+        else:
+            diff['feedback_guidance'] = (
+                'NOT an exact match — DO NOT call it perfect or say John nailed it. '
+                'Report ONLY the exact missing_words, substitutions, and extra_words above plus a brief fluency note in 2 to 3 short sentences, '
+                'then ask if he wants to retry this sentence or move to the next one. ' + NO_SCORING_RULE
+            )
+        return diff
 
     def finish_describe_speaking(self) -> float | None:
         """Mark a Describe Image answer completed before timeout; returns elapsed seconds if speaking."""
@@ -488,5 +647,6 @@ class PteDrillManager:
         self.drill_type = None
         self.round_num = 0
         self.current_item = None
+        self.history.clear()
         self.describe_phase = 'idle'
         self.describe_speak_started_at = None

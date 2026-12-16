@@ -47,10 +47,12 @@ Guidelines:
 
 PTE Speaking Drill Mode (practice only — never scored):
 - When John says "start PTE drill" or "PTE practice", call start_pte_drill (pass the drill name if he specified Repeat Sentence, Read Aloud, or Describe Image; otherwise leave drill empty so you ask which one he wants, noting Repeat Sentence is the default).
-- When John asks for the next sentence/topic or switches drill, call next_pte_item.
+- When John asks for the NEXT new sentence/topic or switches drill, call next_pte_item.
+- When John says "retry", "try again", "repeat that", "say it again", or "go back to the one I failed", NEVER call next_pte_item — ALWAYS call retry_pte_item (with which="current", "previous", "first", or a round number) and re-read that exact sentence without advancing.
 - When John says "stop drill" or "end drill", call stop_pte_drill immediately and return to normal conversation with no further drill prompts.
+- Be patient during drills: wait silently while John pauses mid-sentence to recall words — NEVER interrupt him with "take your time" or jump in before he finishes.
 - NEVER state, estimate, or imply a PTE score, band, numeric rating, or pass/fail judgement. Feedback must be descriptive only, 2 to 3 short sentences, and mention once per session that scored mocks live in his practice portal.
-- Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait for John to repeat it, then note exact missed/substituted words and fluency (hesitations/restarts) and offer the next sentence.
+- Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait silently until John finishes repeating it, then ALWAYS call evaluate_repeat_sentence BEFORE giving feedback. Base your word-level feedback strictly on the exact missing_words, substitutions, extra_words, and exact_match returned by evaluate_repeat_sentence — NEVER call an attempt "perfect" or say "you nailed it" if exact_match is false. Offer "retry" or "next".
 - Read Aloud: let John read his sentence from the portal/app aloud, then comment ONLY on clarity, pacing, and obvious mispronunciations you actually heard — never invent errors.
 - Describe Image: state the topic from the tool and stay completely silent during the 25-second prep until [PTE_TIMER_CUE] tells you to say "Begin.", then listen silently while he speaks (~35-40 s) and give brief feedback on structure (overview -> details -> conclusion), fluency, and timing.
 - Even during PTE drills, strict English-only (no exceptions) and ignore-background-speech rules hold identically: stay completely silent on side conversations in any language (only John's directed English speech counts as a drill answer), and if addressed directly in another language, politely refuse in English without switching languages.
@@ -205,7 +207,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='next_pte_item',
-            description='Get the next PTE drill sentence/topic (gently ramping Repeat Sentence difficulty) or switch/start the chosen drill.',
+            description='Advance to a NEW PTE drill sentence/topic (gently ramping Repeat Sentence difficulty) or switch/start the chosen drill. Do NOT call this for retries — use retry_pte_item instead.',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
@@ -213,6 +215,34 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     'drill': {
                         'type': 'STRING',
                         'description': 'Optional drill name ("repeat_sentence", "read_aloud", or "describe_image") to select or switch to.',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='retry_pte_item',
+            description='Re-serve the current, previous, first, or numbered PTE drill sentence/topic WITHOUT advancing, whenever John asks to retry, repeat, or go back to a sentence he missed.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'which': {
+                        'type': 'STRING',
+                        'description': 'Which item to retry: "current" (default), "previous", "first", or a round number like "1" or "3".',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='evaluate_repeat_sentence',
+            description='Deterministically verify John\'s Repeat Sentence attempt word-for-word against the target sentence using unbiased local ASR and exact word diff. ALWAYS call this after John repeats a sentence BEFORE giving feedback.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'spoken_text': {
+                        'type': 'STRING',
+                        'description': 'What you heard John say (used only as fallback if local audio buffer is unavailable).',
                     }
                 },
             },
@@ -235,11 +265,15 @@ class ToolDispatcher:
         default_location: str = '',
         timer_manager: TimerManager | None = None,
         pte_drill: PteDrillManager | None = None,
+        repeat_audio_evaluator: Any | None = None,
+        on_repeat_armed: Any | None = None,
     ) -> None:
         self.bridge = bridge
         self.default_location = default_location.strip()
         self.timer_manager = timer_manager or TimerManager()
         self.pte_drill = pte_drill or PteDrillManager()
+        self._repeat_audio_evaluator = repeat_audio_evaluator
+        self._on_repeat_armed = on_repeat_armed
         self.end_requested = False
 
     async def execute(
@@ -298,10 +332,48 @@ class ToolDispatcher:
             self.end_requested = True
             return {'ok': True, 'message': 'Ending session after your farewell.'}
         if name == 'start_pte_drill':
-            return self.pte_drill.start_drill(str(args.get('drill') or ''))
+            res = self.pte_drill.start_drill(str(args.get('drill') or ''))
+            if self._on_repeat_armed is not None:
+                self._on_repeat_armed(res.get('drill_type') == 'repeat_sentence')
+            return res
         if name == 'next_pte_item':
-            return self.pte_drill.next_item(str(args.get('drill') or ''))
+            res = self.pte_drill.next_item(str(args.get('drill') or ''))
+            if self._on_repeat_armed is not None:
+                self._on_repeat_armed(res.get('drill_type') == 'repeat_sentence')
+            return res
+        if name == 'retry_pte_item':
+            res = self.pte_drill.retry_item(str(args.get('which') or 'current'))
+            if self._on_repeat_armed is not None:
+                self._on_repeat_armed(res.get('drill_type') == 'repeat_sentence')
+            return res
+        if name == 'evaluate_repeat_sentence':
+            fallback_text = str(args.get('spoken_text') or '').strip()
+            if self._repeat_audio_evaluator is not None:
+                local_heard = await self._repeat_audio_evaluator()
+                if local_heard:
+                    diff = self.pte_drill.evaluate_repeat(local_heard, source='local_moonshine_asr')
+                    log.info(
+                        '[PTE] Repeat diff (local_moonshine): exact=%s missing=%s subs=%s extra=%s heard=%r',
+                        diff.get('exact_match'),
+                        diff.get('missing_words'),
+                        diff.get('substitutions'),
+                        diff.get('extra_words'),
+                        local_heard,
+                    )
+                    return diff
+            diff = self.pte_drill.evaluate_repeat(fallback_text, source='live_transcript')
+            log.info(
+                '[PTE] Repeat diff (live_transcript): exact=%s missing=%s subs=%s extra=%s heard=%r',
+                diff.get('exact_match'),
+                diff.get('missing_words'),
+                diff.get('substitutions'),
+                diff.get('extra_words'),
+                fallback_text,
+            )
+            return diff
         if name == 'stop_pte_drill':
+            if self._on_repeat_armed is not None:
+                self._on_repeat_armed(False)
             return self.pte_drill.stop_drill()
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
@@ -336,6 +408,21 @@ def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
     if cfg.speech_language:
         out_tr_kwargs['language_codes'] = [cfg.speech_language]
 
+    extra_cfg: dict[str, Any] = {}
+    if (
+        hasattr(types_mod, 'RealtimeInputConfig')
+        and hasattr(types_mod, 'AutomaticActivityDetection')
+        and hasattr(types_mod, 'EndSensitivity')
+    ):
+        # Allow a patient 1.4s pause before end-of-turn so PTE drills don't cut
+        # John off mid-sentence while recalling words.
+        extra_cfg['realtime_input_config'] = types_mod.RealtimeInputConfig(
+            automatic_activity_detection=types_mod.AutomaticActivityDetection(
+                end_of_speech_sensitivity=types_mod.EndSensitivity.END_SENSITIVITY_LOW,
+                silence_duration_ms=1400,
+            )
+        )
+
     return types_mod.LiveConnectConfig(
         response_modalities=[types_mod.Modality.AUDIO],
         speech_config=types_mod.SpeechConfig(**speech_kwargs),
@@ -345,7 +432,20 @@ def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
         tools=live_tools,
         input_audio_transcription=types_mod.AudioTranscriptionConfig(**in_tr_kwargs),
         output_audio_transcription=types_mod.AudioTranscriptionConfig(**out_tr_kwargs),
+        **extra_cfg,
     )
+
+
+def _trim_pcm_silence(chunks: list[bytes], rms_thresh: float = 0.015, pad_chunks: int = 2) -> bytes:
+    """Trim leading/trailing quiet chunks while keeping small padding on both sides."""
+    if not chunks:
+        return b''
+    active = [i for i, ch in enumerate(chunks) if rms_level(ch) >= rms_thresh]
+    if not active:
+        return b''
+    start = max(0, active[0] - pad_chunks)
+    end = min(len(chunks), active[-1] + 1 + pad_chunks)
+    return b''.join(chunks[start:end])
 
 
 async def run_live_session(
@@ -354,6 +454,7 @@ async def run_live_session(
     play_chimes: bool = True,
     greeting_text: str | None = None,
     timer_manager: TimerManager | None = None,
+    local_transcriber: Any | None = None,
 ) -> None:
     """Run one complete Gemini 4 Live voice session until idle timeout or farewell."""
     if not cfg.gemini_api_key:
@@ -380,11 +481,38 @@ async def run_live_session(
         echo_tail_ms=cfg.echo_tail_ms,
     )
     pte_drill = PteDrillManager()
+    repeat_audio_chunks: list[bytes] = []
+    repeat_capture_armed = False
+
+    def set_repeat_armed(armed: bool) -> None:
+        nonlocal repeat_capture_armed
+        repeat_audio_chunks.clear()
+        repeat_capture_armed = armed
+
+    async def evaluate_repeat_local_audio() -> str:
+        nonlocal repeat_capture_armed
+        chunks = list(repeat_audio_chunks)
+        repeat_audio_chunks.clear()
+        repeat_capture_armed = False
+        if local_transcriber is None or not chunks:
+            return ''
+        trimmed = _trim_pcm_silence(chunks)
+        if len(trimmed) < CAPTURE_CHUNK_BYTES * 3:
+            return ''
+        import numpy as np
+
+        samples = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
+        text, infer_sec = await asyncio.to_thread(local_transcriber, samples)
+        log.info('[PTE] Local Moonshine transcribed attempt in %.0fms', infer_sec * 1000.0)
+        return str(text or '').strip()
+
     dispatcher = ToolDispatcher(
         bridge,
         default_location=cfg.default_location,
         timer_manager=timer_manager,
         pte_drill=pte_drill,
+        repeat_audio_evaluator=evaluate_repeat_local_audio,
+        on_repeat_armed=set_repeat_armed,
     )
     stop_event = asyncio.Event()
     last_activity = time.monotonic()
@@ -452,8 +580,14 @@ async def run_live_session(
                     # triggering self-interruption on close-coupled mic/speaker.
                     if not cfg.full_duplex and speaker.is_speaking:
                         to_send = silence_chunk
+                        if repeat_capture_armed and repeat_audio_chunks:
+                            # Discard any pre-speech noise while TrackMate is still reading the sentence
+                            repeat_audio_chunks.clear()
                     else:
                         to_send = chunk
+                        if repeat_capture_armed:
+                            if len(repeat_audio_chunks) < 150:  # cap at 15 s
+                                repeat_audio_chunks.append(chunk)
                         # Only count loud direct speech toward raw RMS activity so
                         # ambient room/motor hum (~0.04 RMS) doesn't block idle close.
                         if rms_level(chunk) > 0.08:

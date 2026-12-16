@@ -223,7 +223,13 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
                 await asyncio.sleep(0.5)
                 continue
             log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
-            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
+            await run_live_session(
+                cfg,
+                bridge,
+                play_chimes=True,
+                timer_manager=timers,
+                local_transcriber=detector.transcribe_samples,
+            )
         except KeyboardInterrupt:
             break
         except Exception as exc:
