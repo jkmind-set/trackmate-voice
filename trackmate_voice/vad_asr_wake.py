@@ -16,6 +16,7 @@ import asyncio
 import logging
 import re
 import time
+from collections import deque
 from pathlib import Path
 from typing import Iterable
 
@@ -24,6 +25,35 @@ from .audio import CAPTURE_RATE, capture_mic_chunks
 log = logging.getLogger('trackmate-voice.vad_asr')
 
 VAD_WINDOW_SAMPLES = 512  # 32 ms @ 16 kHz (required by Silero VAD)
+PRE_ROLL_SAMPLES = int(0.25 * CAPTURE_RATE)  # 250 ms real pre-roll (prevents clipping "Hel-")
+POST_ROLL_SAMPLES = int(0.20 * CAPTURE_RATE)  # 200 ms real post-roll (prevents clipping "-te")
+RING_BUFFER_SAMPLES = int(8.0 * CAPTURE_RATE)  # 8 s rolling audio history (~512 KB)
+RING_BUFFER_FRAMES = RING_BUFFER_SAMPLES // VAD_WINDOW_SAMPLES  # 250 frames @ 32 ms
+
+
+def extract_padded_segment(
+    ring_audio,
+    ring_start_sample: int,
+    seg_start_sample: int,
+    seg_samples,
+    pre_roll: int = PRE_ROLL_SAMPLES,
+    post_roll: int = POST_ROLL_SAMPLES,
+):
+    """Slice real pre/post-roll audio around a Silero VAD segment from the rolling buffer.
+
+    Falls back to `seg_samples` if the segment indices fall outside the ring window.
+    """
+    seg_len = len(seg_samples)
+    if seg_len == 0 or len(ring_audio) == 0:
+        return seg_samples
+    ring_end_sample = ring_start_sample + len(ring_audio)
+    want_start = max(ring_start_sample, seg_start_sample - pre_roll)
+    want_end = min(ring_end_sample, seg_start_sample + seg_len + post_roll)
+    if want_start >= want_end or seg_start_sample < ring_start_sample or seg_start_sample >= ring_end_sample:
+        return seg_samples
+    rel_start = want_start - ring_start_sample
+    rel_end = want_end - ring_start_sample
+    return ring_audio[rel_start:rel_end]
 
 DEFAULT_VAD_WAKE_PHRASES: tuple[str, ...] = (
     'HELLO MATE',
@@ -95,9 +125,9 @@ class VadAsrWakeDetector:
         vad_model_path: str,
         asr_model_dir: str,
         phrases: Iterable[str] = DEFAULT_VAD_WAKE_PHRASES,
-        vad_threshold: float = 0.45,
+        vad_threshold: float = 0.25,
         min_silence_sec: float = 0.35,
-        min_speech_sec: float = 0.25,
+        min_speech_sec: float = 0.20,
         max_speech_sec: float = 4.0,
         num_threads: int = 2,
         log_transcripts: bool = False,
@@ -185,6 +215,8 @@ async def wait_for_vad_asr_wakeup(
     stop_event = cancel_event or asyncio.Event()
     matched = ''
     pending_buf = np.empty(0, dtype=np.float32)
+    ring_frames: deque[np.ndarray] = deque()
+    ring_start_sample = 0
 
     async for chunk in capture_mic_chunks(device=capture_device, stop_event=stop_event):
         if stop_event.is_set():
@@ -197,18 +229,32 @@ async def wait_for_vad_asr_wakeup(
             pending_buf = samples
 
         while pending_buf.size >= VAD_WINDOW_SAMPLES:
-            frame = pending_buf[:VAD_WINDOW_SAMPLES]
+            frame = pending_buf[:VAD_WINDOW_SAMPLES].copy()
             pending_buf = pending_buf[VAD_WINDOW_SAMPLES:]
             vad.accept_waveform(frame)
+            ring_frames.append(frame)
+            if len(ring_frames) > RING_BUFFER_FRAMES:
+                ring_frames.popleft()
+                ring_start_sample += VAD_WINDOW_SAMPLES
 
         # Drain any completed speech segments from Silero VAD
+        if not vad.empty():
+            ring_audio = np.concatenate(tuple(ring_frames)) if ring_frames else np.empty(0, dtype=np.float32)
         while not vad.empty():
             seg = vad.front
             vad.pop()
-            seg_samples = np.asarray(seg.samples, dtype=np.float32)
-            dur_sec = len(seg_samples) / float(CAPTURE_RATE)
-            if dur_sec < detector.min_speech_sec:
+            raw_seg = np.asarray(seg.samples, dtype=np.float32)
+            raw_dur = len(raw_seg) / float(CAPTURE_RATE)
+            if raw_dur < detector.min_speech_sec:
                 continue
+
+            seg_samples = extract_padded_segment(
+                ring_audio,
+                ring_start_sample,
+                int(seg.start),
+                raw_seg,
+            )
+            dur_sec = len(seg_samples) / float(CAPTURE_RATE)
 
             text, infer_sec = await asyncio.to_thread(detector.transcribe_samples, seg_samples)
             hit = match_wake_phrase(text, detector.phrases)

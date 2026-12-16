@@ -47,7 +47,7 @@ class VoiceConfig:
     asr_model_dir: str = (
         '/home/pi/trackmate-voice/models/sherpa-onnx-moonshine-base-en-int8'
     )
-    vad_threshold: float = 0.45
+    vad_threshold: float = 0.25
     vad_min_silence_sec: float = 0.35
     vad_log_transcripts: bool = False
     wake_words: tuple[str, ...] = (
@@ -115,7 +115,7 @@ class VoiceConfig:
                 'TRACKMATE_ASR_MODEL_DIR',
                 '/home/pi/trackmate-voice/models/sherpa-onnx-moonshine-base-en-int8',
             ).strip(),
-            vad_threshold=float(os.environ.get('TRACKMATE_VAD_THRESHOLD', '0.45')),
+            vad_threshold=float(os.environ.get('TRACKMATE_VAD_THRESHOLD', '0.25')),
             vad_min_silence_sec=float(os.environ.get('TRACKMATE_VAD_MIN_SILENCE_SEC', '0.35')),
             vad_log_transcripts=os.environ.get('TRACKMATE_VAD_LOG_TRANSCRIPTS', '').lower()
             in ('1', 'true', 'yes'),

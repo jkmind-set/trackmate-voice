@@ -13,6 +13,7 @@ from trackmate_voice.config import VoiceConfig
 from trackmate_voice.kws_wake import format_keyword_label
 from trackmate_voice.vad_asr_wake import (
     DEFAULT_VAD_WAKE_PHRASES,
+    extract_padded_segment,
     match_wake_phrase,
     normalize_transcript,
 )
@@ -210,6 +211,28 @@ class VoiceUnitTests(unittest.TestCase):
             'what time is the meeting',
         ):
             self.assertEqual(match_wake_phrase(non_wake, DEFAULT_VAD_WAKE_PHRASES), '', non_wake)
+
+        # Verify pre/post-roll slicing around Silero VAD segment indices
+        ring = list(range(100, 200))  # ring_start_sample=100 .. 200
+        padded = extract_padded_segment(
+            ring_audio=ring,
+            ring_start_sample=100,
+            seg_start_sample=130,
+            seg_samples=ring[30:50],
+            pre_roll=10,
+            post_roll=5,
+        )
+        self.assertEqual(padded, list(range(120, 155)))
+        # Out-of-range fallback returns original seg_samples safely
+        fallback = extract_padded_segment(
+            ring_audio=ring,
+            ring_start_sample=100,
+            seg_start_sample=50,
+            seg_samples=[1, 2, 3],
+            pre_roll=10,
+            post_roll=5,
+        )
+        self.assertEqual(fallback, [1, 2, 3])
 
     def test_companion_time_rss_and_timers(self):
         self.assertGreater(len(ALARM_CHIME_PCM), 4000)
