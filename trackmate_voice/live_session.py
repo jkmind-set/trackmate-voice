@@ -465,8 +465,8 @@ def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
     )
 
 
-def _trim_pcm_silence(chunks: list[bytes], rms_thresh: float = 0.015, pad_chunks: int = 2) -> bytes:
-    """Trim leading/trailing quiet chunks while keeping small padding on both sides."""
+def _trim_pcm_silence(chunks: list[bytes], rms_thresh: float = 0.012, pad_chunks: int = 4) -> bytes:
+    """Trim leading/trailing quiet chunks while keeping 400 ms pre/post-roll padding."""
     if not chunks:
         return b''
     active = [i for i, ch in enumerate(chunks) if rms_level(ch) >= rms_thresh]
@@ -614,18 +614,21 @@ async def run_live_session(
                     # triggering self-interruption on close-coupled mic/speaker.
                     if not cfg.full_duplex and speaker.is_speaking:
                         to_send = silence_chunk
-                        if repeat_capture_armed and repeat_audio_chunks:
-                            # Discard any pre-speech noise while TrackMate is still reading the sentence
-                            repeat_audio_chunks.clear()
                     else:
                         to_send = chunk
-                        if repeat_capture_armed:
-                            if len(repeat_audio_chunks) < 150:  # cap at 15 s
-                                repeat_audio_chunks.append(chunk)
                         # Only count loud direct speech toward raw RMS activity so
                         # ambient room/motor hum (~0.04 RMS) doesn't block idle close.
                         if rms_level(chunk) > 0.08:
                             last_activity = time.monotonic()
+
+                    # Capture Repeat Sentence audio immediately after playback finishes
+                    # (do not discard the 400ms echo tail, which clips soft word-1 onsets).
+                    if repeat_capture_armed:
+                        if speaker.is_playing_audio:
+                            if repeat_audio_chunks:
+                                repeat_audio_chunks.clear()
+                        elif len(repeat_audio_chunks) < 150:  # cap at 15 s
+                            repeat_audio_chunks.append(chunk)
                     await session.send_realtime_input(
                         audio=types.Blob(data=to_send, mime_type='audio/pcm;rate=16000')
                     )

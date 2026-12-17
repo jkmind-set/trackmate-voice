@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from types import SimpleNamespace
 
-from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, rms_level
+from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, AudioSpeaker, rms_level
 from trackmate_voice.bridge import TrackMateBridge
 from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
 from trackmate_voice.config import VoiceConfig
@@ -20,6 +20,7 @@ from trackmate_voice.vad_asr_wake import (
 from trackmate_voice.live_session import (
     SYSTEM_INSTRUCTION,
     ToolDispatcher,
+    _trim_pcm_silence,
     build_live_config,
 )
 from trackmate_voice.pte_drill import (
@@ -661,6 +662,21 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('difficulty="harder"', SYSTEM_INSTRUCTION)
         self.assertIn('OMIT difficulty on plain', SYSTEM_INSTRUCTION)
         self.assertIn('we are done', SYSTEM_INSTRUCTION)
+
+        # Pre-roll padding keeps 400ms (4 chunks) before first active speech chunk
+        quiet = bytes(3200)
+        loud = WAKE_CHIME_PCM[:3200]
+        trimmed = _trim_pcm_silence([quiet] * 6 + [loud, loud] + [quiet] * 6)
+        # 4 pre + 2 loud + 4 post = 10 chunks
+        self.assertEqual(len(trimmed), 10 * 3200)
+
+        # AudioSpeaker.is_playing_audio clears before the 400ms echo tail
+        import time as _time
+
+        spk = AudioSpeaker(echo_tail_ms=400)
+        spk._playing_until = _time.monotonic() - 0.1
+        self.assertFalse(spk.is_playing_audio)
+        self.assertTrue(spk.is_speaking)
 
         # 3. Switch to Read Aloud
         ra = mgr.next_item('read_aloud')

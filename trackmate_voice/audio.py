@@ -73,6 +73,11 @@ class AudioSpeaker:
         self._lock = asyncio.Lock()
 
     @property
+    def is_playing_audio(self) -> bool:
+        """True only while PCM audio is actively playing (excludes post-speech echo tail)."""
+        return time.monotonic() < self._playing_until
+
+    @property
     def is_speaking(self) -> bool:
         return time.monotonic() < (self._playing_until + self.echo_tail_sec)
 
