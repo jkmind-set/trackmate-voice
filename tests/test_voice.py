@@ -1070,6 +1070,7 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('Malayalam side-talk is ignored completely', SYSTEM_INSTRUCTION)
         self.assertIn('strictly English-only (no exceptions)', SYSTEM_INSTRUCTION)
         self.assertIn('NEVER judge move legality', SYSTEM_INSTRUCTION)
+        self.assertIn('corrects a misheard last move', SYSTEM_INSTRUCTION)
 
 
 if __name__ == '__main__':
