@@ -858,6 +858,31 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('check', bad_castle['reason'].lower())
         self.assertEqual(arb.board.fen(), fen_castle)
 
+        # 4. Mixed SAN + spoken "check" ("Bb4 check") and illegal compact SAN ("Nxg5")
+        arb.start_game('Shinu', 'John')
+        for mv in ('e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'c3', 'Nf6', 'd4', 'exd4', 'cxd4'):
+            self.assertTrue(arb.make_move(mv)['accepted'], mv)
+        chk = arb.make_move('Bb4 check')
+        self.assertTrue(chk['accepted'] and chk['in_check'])
+        self.assertEqual(chk['move_san'], 'Bb4+')
+
+        # In check from Bb4+, pseudo-legal Nxg5 is rejected with check reason (not "no board square")
+        fen_now = arb.board.fen()
+        bad_san_check = arb.make_move('Nxg5')
+        self.assertFalse(bad_san_check['accepted'])
+        self.assertTrue(bad_san_check.get('illegal'))
+        self.assertIn('king in check', bad_san_check['reason'].lower())
+        self.assertEqual(arb.board.fen(), fen_now)
+
+        # Unreachable compact SAN ("Nxh1") explains piece cannot reach square
+        arb.make_move('Nc3')
+        fen_blk = arb.board.fen()
+        bad_san_reach = arb.make_move('Nxh1')
+        self.assertFalse(bad_san_reach['accepted'])
+        self.assertTrue(bad_san_reach.get('illegal'))
+        self.assertIn('knight cannot reach h1', bad_san_reach['reason'].lower())
+        self.assertEqual(arb.board.fen(), fen_blk)
+
     def test_chess_castling_en_passant_and_promotion(self):
         import chess
 

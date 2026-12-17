@@ -701,18 +701,35 @@ class ChessArbiterManager:
                 'announcement': f'{reason} {self._side_name(self.board.turn)} to move.',
             }
 
-        # 2. Try direct SAN (e.g., "Nf3", "Bxc6", "e4", "Nbd7", "e8=Q") when single compact token
-        compact_san = _normalize_utterance(raw).replace(' ', '')
-        if len(raw.split()) == 1 and re.fullmatch(r'[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?', compact_san):
+        # 2. Try direct SAN (e.g., "Nf3", "Bxc6", "Bb4 check", "Nbd7", "e8=Q")
+        san_words = [w for w in _normalize_utterance(raw).split() if w.lower() not in ('check', 'checkmate', 'mate')]
+        san_match = (
+            re.fullmatch(r'([KQRBN])?([a-h])?([1-8])?x?([a-h][1-8])(?:=([QRBN]))?', san_words[0])
+            if len(san_words) == 1
+            else None
+        )
+        if san_match is not None:
+            compact_san = san_words[0]
             try:
                 san_move = self.board.parse_san(compact_san)
                 return self._apply_move(san_move)
-            except chess.AmbiguousMoveError:
-                pass  # fall through to structured disambiguation prompt
-            except chess.IllegalMoveError:
-                pass  # fall through to structured promotion/illegal explanation
-            except chess.InvalidMoveError:
-                pass
+            except (chess.AmbiguousMoveError, chess.IllegalMoveError, chess.InvalidMoveError):
+                # Expand compact SAN into structured tokens so disambiguation, promotion-ask,
+                # and deterministic illegal-move reasons all work identically.
+                san_piece_map = {'K': 'king', 'Q': 'queen', 'R': 'rook', 'B': 'bishop', 'N': 'knight'}
+                expanded: list[str] = []
+                if san_match.group(1):
+                    expanded.append(san_piece_map[san_match.group(1)])
+                if san_match.group(2):
+                    expanded.append(san_match.group(2))
+                if san_match.group(3):
+                    expanded.append(san_match.group(3))
+                if 'x' in compact_san:
+                    expanded.append('takes')
+                expanded.append(san_match.group(4))
+                if san_match.group(5):
+                    expanded.append(san_piece_map[san_match.group(5)])
+                tokens = expanded
 
         # 3. Structured spoken move parsing
         squares = _extract_squares(tokens)
