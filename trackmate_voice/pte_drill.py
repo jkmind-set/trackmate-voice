@@ -367,6 +367,26 @@ def normalize_drill_name(raw: str) -> str:
     return ''
 
 
+def normalize_difficulty(raw: str) -> str:
+    """Map spoken difficulty cues to 'easy' | 'medium' | 'hard' | 'harder' | ''."""
+    cleaned = re.sub(r'[^a-z0-9\s]', ' ', (raw or '').lower())
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned or cleaned in ('auto', 'same', 'keep', 'none'):
+        return ''
+    if any(
+        tok in cleaned
+        for tok in ('easy', 'easier', 'short', 'too long', 'simpler', 'simple', 'lower', 'down', 'tier 1')
+    ) or cleaned == '1':
+        return 'easy'
+    if any(tok in cleaned for tok in ('harder', 'longer', 'step up', 'more challenging', 'increase')) or cleaned == 'up':
+        return 'harder'
+    if any(tok in cleaned for tok in ('medium', 'moderate', 'normal', 'mid', 'tier 2')) or cleaned == '2':
+        return 'medium'
+    if any(tok in cleaned for tok in ('hard', 'difficult', 'tier 3')) or cleaned == '3':
+        return 'hard'
+    return ''
+
+
 @dataclass(frozen=True)
 class DescribeTimingConfig:
     prep_sec: float = 25.0
@@ -389,6 +409,8 @@ class PteDrillManager:
         self.active: bool = False
         self.drill_type: str | None = None
         self.round_num: int = 0
+        self.current_tier: int = 1
+        self.locked_tier: int | None = None
         self.portal_disclaimer_spoken: bool = False
         self.current_item: dict[str, Any] | None = None
         self.describe_phase: str = 'idle'  # idle | prep | speaking
@@ -428,14 +450,42 @@ class PteDrillManager:
             return True
         return False
 
-    def _pick_repeat_sentence(self, round_num: int) -> dict[str, Any]:
-        # Gentle difficulty ramp: rounds 1-2 -> tier 1, 3-4 -> tier 2, 5+ -> tier 3
+    def _resolve_repeat_tier(self, round_num: int, difficulty: str = '') -> int:
+        norm = normalize_difficulty(difficulty)
+        if norm == 'easy':
+            self.locked_tier = 1
+            self.current_tier = 1
+            return 1
+        if norm == 'medium':
+            self.locked_tier = 2
+            self.current_tier = 2
+            return 2
+        if norm == 'hard':
+            self.locked_tier = 3
+            self.current_tier = 3
+            return 3
+        if norm == 'harder':
+            stepped = min(3, self.current_tier + 1)
+            self.locked_tier = stepped
+            self.current_tier = stepped
+            return stepped
+
+        if self.locked_tier is not None:
+            self.current_tier = self.locked_tier
+            return self.locked_tier
+
+        # Default gentle difficulty ramp: rounds 1-2 -> tier 1, 3-4 -> tier 2, 5+ -> tier 3
         if round_num <= 2:
             tier = 1
         elif round_num <= 4:
             tier = 2
         else:
             tier = 3
+        self.current_tier = tier
+        return tier
+
+    def _pick_repeat_sentence(self, round_num: int, difficulty: str = '') -> dict[str, Any]:
+        tier = self._resolve_repeat_tier(round_num, difficulty=difficulty)
 
         pool = REPEAT_SENTENCE_BANK[tier]
         for idx, sentence in enumerate(pool):
@@ -519,10 +569,12 @@ class PteDrillManager:
         except asyncio.CancelledError:
             return
 
-    def start_drill(self, drill: str = '') -> dict[str, Any]:
+    def start_drill(self, drill: str = '', difficulty: str = '') -> dict[str, Any]:
         """Enter PTE speaking drill mode, either asking which drill or starting one directly."""
         self._cancel_timer()
         self.active = True
+        self.current_tier = 1
+        self.locked_tier = None
         normalized = normalize_drill_name(drill)
         disclaimer_needed = self._consume_disclaimer_flag()
 
@@ -551,31 +603,33 @@ class PteDrillManager:
 
         self.drill_type = normalized
         self.round_num = 0
-        return self._build_next_round(disclaimer_needed=disclaimer_needed)
+        return self._build_next_round(disclaimer_needed=disclaimer_needed, difficulty=difficulty)
 
-    def next_item(self, drill: str = '') -> dict[str, Any]:
-        """Advance to the next drill round (or switch/default drill if requested)."""
+    def next_item(self, drill: str = '', difficulty: str = '') -> dict[str, Any]:
+        """Advance to the next drill round (or switch/default drill or adjust difficulty)."""
         normalized = normalize_drill_name(drill)
         if not self.active:
-            return self.start_drill(normalized or 'repeat_sentence')
+            return self.start_drill(normalized or 'repeat_sentence', difficulty=difficulty)
 
         if normalized and normalized != self.drill_type:
             self.drill_type = normalized
             self.round_num = 0
+            self.current_tier = 1
+            self.locked_tier = None
         elif not self.drill_type:
             self.drill_type = 'repeat_sentence'
             self.round_num = 0
 
         disclaimer_needed = self._consume_disclaimer_flag()
-        return self._build_next_round(disclaimer_needed=disclaimer_needed)
+        return self._build_next_round(disclaimer_needed=disclaimer_needed, difficulty=difficulty)
 
-    def _build_next_round(self, disclaimer_needed: bool) -> dict[str, Any]:
+    def _build_next_round(self, disclaimer_needed: bool, difficulty: str = '') -> dict[str, Any]:
         self._cancel_timer()
         self.round_num += 1
         drill = self.drill_type or 'repeat_sentence'
 
         if drill == 'repeat_sentence':
-            item = self._pick_repeat_sentence(self.round_num)
+            item = self._pick_repeat_sentence(self.round_num, difficulty=difficulty)
             self.current_item = item
             self.history.append(
                 {
@@ -585,10 +639,12 @@ class PteDrillManager:
                 }
             )
             log.info(
-                '[PTE] Repeat Sentence round %d (tier=%d, words=%d)',
+                '[PTE] Repeat Sentence round %d (tier=%d, locked=%s, words=%d, difficulty=%r)',
                 self.round_num,
                 item['tier'],
+                self.locked_tier,
                 item['word_count'],
+                difficulty,
             )
             return self._repeat_sentence_payload(
                 item=item,
@@ -670,6 +726,7 @@ class PteDrillManager:
             'round': round_num,
             'is_retry': is_retry,
             'difficulty_tier': item['tier'],
+            'difficulty_locked': self.locked_tier is not None,
             'sentence': item['sentence'],
             'word_count': item['word_count'],
             'portal_disclaimer_needed': disclaimer_needed,
@@ -846,6 +903,8 @@ class PteDrillManager:
         self.active = False
         self.drill_type = None
         self.round_num = 0
+        self.current_tier = 1
+        self.locked_tier = None
         self.current_item = None
         self.history.clear()
         self.describe_phase = 'idle'

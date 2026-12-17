@@ -30,6 +30,7 @@ from trackmate_voice.pte_drill import (
     are_phonetically_close,
     compute_repeat_diff,
     contains_score_language,
+    normalize_difficulty,
     normalize_drill_name,
     reconcile_repeat_diff,
 )
@@ -336,7 +337,7 @@ class VoiceUnitTests(unittest.TestCase):
         )
         self.assertEqual(
             live_cfg.realtime_input_config.automatic_activity_detection.silence_duration_ms,
-            1400,
+            1800,
         )
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
@@ -549,6 +550,82 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn("DO NOT call it 'perfect'", ev['feedback_guidance'])
         self.assertIn("'coastal' came through a bit unclear", ev['feedback_guidance'])
         self.assertFalse(contains_score_language(ev['clarity_tips'][0]['note']))
+
+        # 7. Shinu's real cases from 16 Dec:
+        # (a) Perfect repeat grades exact_match=True
+        shinu_perfect = reconcile_repeat_diff(
+            target='The campus library closes early on Friday afternoons.',
+            moonshine_heard='The campus library closes early on Friday afternoons.',
+            gemini_heard='The campus library closes early on Friday afternoons.',
+        )
+        self.assertTrue(shinu_perfect['exact_match'])
+        self.assertEqual(shinu_perfect['substitutions'], [])
+        self.assertEqual(shinu_perfect['clarity_tips'], [])
+
+        # (b) "by" for "before" is a real substitution (caught even if Gemini autocorrected)
+        shinu_by_before = reconcile_repeat_diff(
+            target='Please submit your project report before Tuesday morning.',
+            moonshine_heard='Please submit your project report by Tuesday morning.',
+            gemini_heard='Please submit your project report before Tuesday morning.',
+        )
+        self.assertFalse(shinu_by_before['exact_match'])
+        self.assertEqual(shinu_by_before['clarity_tips'], [])
+        self.assertIn({'expected': 'before', 'heard': 'by'}, shinu_by_before['substitutions'])
+
+    def test_pte_shinu_too_long_difficulty_control_and_step_up(self):
+        # All Tier 1 sentences must be short (8-9 words)
+        for s in REPEAT_SENTENCE_BANK[1]:
+            wc = len(s.split())
+            self.assertGreaterEqual(wc, 8, s)
+            self.assertLessEqual(wc, 9, s)
+
+        self.assertEqual(normalize_difficulty("It's too long"), 'easy')
+        self.assertEqual(normalize_difficulty('shorter one'), 'easy')
+        self.assertEqual(normalize_difficulty('easier'), 'easy')
+        self.assertEqual(normalize_difficulty('harder'), 'harder')
+        self.assertEqual(normalize_difficulty('longer one'), 'harder')
+
+        # Shinu's exact case (16 Dec): advance to round 4 (Tier 2), then say "too long"
+        mgr = PteDrillManager()
+        mgr.start_drill('repeat_sentence')  # round 1 (tier 1)
+        mgr.next_item()  # round 2 (tier 1)
+        mgr.next_item()  # round 3 (tier 2)
+        r4 = mgr.next_item()  # round 4 (tier 2)
+        self.assertEqual(r4['round'], 4)
+        self.assertEqual(r4['difficulty_tier'], 2)
+
+        # Saying "too long" at round 4 MUST drop straight to Tier 1 (8-9 words), NEVER Tier 3 (13-14 words)
+        r5 = mgr.next_item(difficulty='too long')
+        self.assertEqual(r5['round'], 5)
+        self.assertEqual(r5['difficulty_tier'], 1)
+        self.assertTrue(r5['difficulty_locked'])
+        self.assertLessEqual(r5['word_count'], 9)
+
+        # Following round with plain next_item() MUST stay at Tier 1 until user asks otherwise
+        r6 = mgr.next_item()
+        self.assertEqual(r6['round'], 6)
+        self.assertEqual(r6['difficulty_tier'], 1)
+        self.assertLessEqual(r6['word_count'], 9)
+
+        # "harder" steps up exactly one tier (1 -> 2 -> 3, capped at 3)
+        r7 = mgr.next_item(difficulty='harder')
+        self.assertEqual(r7['difficulty_tier'], 2)
+        r8 = mgr.next_item()
+        self.assertEqual(r8['difficulty_tier'], 2)  # stays at 2
+        r9 = mgr.next_item(difficulty='longer')
+        self.assertEqual(r9['difficulty_tier'], 3)
+        r10 = mgr.next_item(difficulty='harder')
+        self.assertEqual(r10['difficulty_tier'], 3)  # capped at top tier
+
+        # Starting a fresh drill resets the tier lock
+        mgr.stop_drill()
+        fresh = mgr.start_drill('repeat_sentence')
+        self.assertEqual(fresh['difficulty_tier'], 1)
+        self.assertFalse(fresh['difficulty_locked'])
+
+        # System instruction explicitly instructs Gemini to pass difficulty through
+        self.assertIn('difficulty="easy"', SYSTEM_INSTRUCTION)
+        self.assertIn('difficulty="harder"', SYSTEM_INSTRUCTION)
 
         # 3. Switch to Read Aloud
         ra = mgr.next_item('read_aloud')

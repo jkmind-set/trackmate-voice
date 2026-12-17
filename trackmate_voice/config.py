@@ -66,6 +66,7 @@ class VoiceConfig:
     kws_score: float = 2.0
     kws_threshold: float = 0.15
     idle_timeout_sec: float = 45.0
+    live_silence_duration_ms: int = 1800
     echo_tail_ms: int = 400
     full_duplex: bool = False
     speaker_volume_pct: int = 80
@@ -130,6 +131,7 @@ class VoiceConfig:
             kws_score=float(os.environ.get('TRACKMATE_KWS_SCORE', '2.0')),
             kws_threshold=float(os.environ.get('TRACKMATE_KWS_THRESHOLD', '0.15')),
             idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
+            live_silence_duration_ms=int(os.environ.get('TRACKMATE_LIVE_SILENCE_MS', '1800')),
             echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
             full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),
             speaker_volume_pct=int(os.environ.get('TRACKMATE_SPEAKER_VOLUME', '80')),

@@ -47,7 +47,8 @@ Guidelines:
 
 PTE Speaking Drill Mode (practice only — never scored):
 - When John says "start PTE drill" or "PTE practice", call start_pte_drill (pass the drill name if he specified Repeat Sentence, Read Aloud, or Describe Image; otherwise leave drill empty so you ask which one he wants, noting Repeat Sentence is the default).
-- When John asks for the NEXT new sentence/topic or switches drill, call next_pte_item.
+- When the user asks for the NEXT new sentence/topic or switches drill, call next_pte_item.
+- Difficulty control: when the user says "too long", "shorter", "easier one", or similar, ALWAYS pass difficulty="easy" to next_pte_item (NEVER call next_pte_item without difficulty — it must drop straight to a short 8-9 word Tier 1 sentence and stay there). When they ask for "harder" or "longer", pass difficulty="harder" to step up one tier.
 - When John says "retry", "try again", "repeat that", "say it again", or "go back to the one I failed", NEVER call next_pte_item — ALWAYS call retry_pte_item (with which="current", "previous", "first", or a round number) and re-read that exact sentence without advancing.
 - When John says "stop drill" or "end drill", call stop_pte_drill immediately and return to normal conversation with no further drill prompts.
 - Be patient during drills: wait silently while John pauses mid-sentence to recall words — NEVER interrupt him with "take your time" or jump in before he finishes.
@@ -193,21 +194,25 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='start_pte_drill',
-            description='Start PTE speaking practice drill mode (repeat_sentence, read_aloud, or describe_image). Leave drill empty to ask John which drill he wants (default: repeat_sentence).',
+            description='Start PTE speaking practice drill mode (repeat_sentence, read_aloud, or describe_image). Leave drill empty to ask which drill they want (default: repeat_sentence).',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
                 'properties': {
                     'drill': {
                         'type': 'STRING',
-                        'description': 'Optional drill name: "repeat_sentence", "read_aloud", or "describe_image". Omit if John did not specify one.',
-                    }
+                        'description': 'Optional drill name: "repeat_sentence", "read_aloud", or "describe_image". Omit if unspecified.',
+                    },
+                    'difficulty': {
+                        'type': 'STRING',
+                        'description': 'Optional starting difficulty for Repeat Sentence: "easy" (8-9 words), "medium", or "hard".',
+                    },
                 },
             },
         ),
         types_mod.FunctionDeclaration(
             name='next_pte_item',
-            description='Advance to a NEW PTE drill sentence/topic (gently ramping Repeat Sentence difficulty) or switch/start the chosen drill. Do NOT call this for retries — use retry_pte_item instead.',
+            description='Advance to a NEW PTE drill sentence/topic or switch drill. ALWAYS set difficulty="easy" if the user says "too long", "shorter", or "easier" (drops immediately to 8-9 word Tier 1 and stays there), or difficulty="harder" if they ask for harder/longer. Do NOT call this for retries — use retry_pte_item instead.',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
@@ -215,7 +220,11 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     'drill': {
                         'type': 'STRING',
                         'description': 'Optional drill name ("repeat_sentence", "read_aloud", or "describe_image") to select or switch to.',
-                    }
+                    },
+                    'difficulty': {
+                        'type': 'STRING',
+                        'description': 'Explicit difficulty override for Repeat Sentence: "easy" (shorter/too long -> Tier 1), "medium", "hard", or "harder" (step up one tier).',
+                    },
                 },
             },
         ),
@@ -332,12 +341,18 @@ class ToolDispatcher:
             self.end_requested = True
             return {'ok': True, 'message': 'Ending session after your farewell.'}
         if name == 'start_pte_drill':
-            res = self.pte_drill.start_drill(str(args.get('drill') or ''))
+            res = self.pte_drill.start_drill(
+                str(args.get('drill') or ''),
+                difficulty=str(args.get('difficulty') or ''),
+            )
             if self._on_repeat_armed is not None:
                 self._on_repeat_armed(res.get('drill_type') == 'repeat_sentence')
             return res
         if name == 'next_pte_item':
-            res = self.pte_drill.next_item(str(args.get('drill') or ''))
+            res = self.pte_drill.next_item(
+                str(args.get('drill') or ''),
+                difficulty=str(args.get('difficulty') or ''),
+            )
             if self._on_repeat_armed is not None:
                 self._on_repeat_armed(res.get('drill_type') == 'repeat_sentence')
             return res
@@ -421,12 +436,14 @@ def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
         and hasattr(types_mod, 'AutomaticActivityDetection')
         and hasattr(types_mod, 'EndSensitivity')
     ):
-        # Allow a patient 1.4s pause before end-of-turn so PTE drills don't cut
-        # John off mid-sentence while recalling words.
+        # Allow a patient 1.8s pause before end-of-turn so PTE drills don't cut
+        # speakers off mid-sentence while recalling words. (Gemini Live sets
+        # realtime_input_config once at WebSocket setup; mid-session VAD changes
+        # are not supported by LiveClientMessage.)
         extra_cfg['realtime_input_config'] = types_mod.RealtimeInputConfig(
             automatic_activity_detection=types_mod.AutomaticActivityDetection(
                 end_of_speech_sensitivity=types_mod.EndSensitivity.END_SENSITIVITY_LOW,
-                silence_duration_ms=1400,
+                silence_duration_ms=cfg.live_silence_duration_ms,
             )
         )
 
