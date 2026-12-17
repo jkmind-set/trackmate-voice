@@ -43,6 +43,7 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 | `get_weather` / `get_news` / `get_time` | Live Open-Meteo weather, Google News RSS headlines, and local clock (`BLOCKING`) |
 | `set_timer` / `list_timers` / `cancel_timer` | Local countdown timers that ring on TrackMate's speaker (`BLOCKING`, persists across standby) |
 | `start_pte_drill` / `next_pte_item` / `retry_pte_item` / `evaluate_repeat_sentence` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence with deterministic dual-ear Moonshine/Gemini reconciliation + retry/go-back, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
+| `start_chess` / `make_chess_move` / `undo_chess_move` / `chess_status` / `end_chess` | Deterministic offline `python-chess` arbitrator for physical-board voice games (`BLOCKING`, validates legality/endings, logs PGN on game end) |
 | `end_conversation` | Cleanly closes the live session after saying goodbye |
 
 ---
@@ -58,6 +59,23 @@ During any normal Gemini Live voice session, say **"start PTE drill"** or **"PTE
 - **Retry / difficulty / switch**: say *"retry"*, *"repeat that"*, or *"go back to the first one"* to re-attempt without advancing; say *"too long"*, *"shorter"*, or *"easier"* to drop immediately to short 8–9 word Tier 1 sentences (and stay there until you say *"harder"* / *"longer"*); or say *"next sentence"* / *"switch to Describe Image"*.
 - **Exit cleanly**: say **"stop drill"** or **"end drill"** to return to normal TrackMate conversation (all drill state and timers clear immediately; normal 45 s idle close and `end_conversation` still apply).
 - **No-scoring boundary**: TrackMate is a fluency practice partner only — it **never states or implies a PTE score, band, or pass/fail judgement**, and reminds you once per session that scored mocks live in your practice portal.
+
+---
+
+## Chess Arbitrator Mode (v1 — Physical Board, Voice Moves)
+
+Play chess on a physical board while TrackMate tracks the position deterministically offline (`python-chess`, `chess==2.0.0`, zero cloud chess cost) and announces moves, checks, illegal moves, and game endings concisely in Leda's voice:
+
+- **Start / assign players**: say **"Start chess"** or **"Chess arbitrator"**. TrackMate asks who is playing White and who is playing Black, then confirms (e.g., *"John White, Shinu Black. White to move."*).
+- **Spoken moves**: say squares (*"e4"*, *"e four"*, *"pawn to e4"*), pieces (*"knight f3"*, *"bishop takes c6"*, *"queen to d1"*), castling (*"castle kingside"* / *"short castle"*, *"castle queenside"* / *"long castle"*), or promotions (*"e8 queen"* — if you omit the piece, TrackMate asks *"Promote to queen?"* rather than assuming). Ambiguous moves prompt for the origin square (*"Knight from b8 or f6?"*).
+- **Corrections & queries**: say **"Undo"** / **"Take back"** (or *"undo twice"*) to revert half-moves — even after checkmate to reopen the game. Ask *"Whose turn?"*, *"What was the last move?"*, *"Read the moves"*, or *"Am I in check?"* at any time.
+- **Endings & PGN export**: detects checkmate, stalemate, insufficient material, threefold repetition, and the 50-move rule automatically, plus confirmed resignation (*"I resign"*) and confirmed agreed draw (*"We agree a draw"*). On game end, the clean PGN move list (headers + moves only — never side-talk) is logged to `journalctl -u trackmate-voice.service`.
+- **Exit cleanly**: say **"Stop chess"** or **"End game"** to clear chess state and return to normal conversation.
+- **v1 Scope Notes**:
+  - **Voice-announced moves only** — no camera board recognition in v1.
+  - **Session-scoped only** — game state lives in memory for the active session and does **not** persist across a service restart.
+  - **No chess clock in v1** — timing is out of scope for v1 and noted as a possible v2 addition.
+  - **Side-talk & English lock**: casual conversation and Malayalam side-talk between moves are ignored; all replies remain strictly English-only.
 
 ---
 

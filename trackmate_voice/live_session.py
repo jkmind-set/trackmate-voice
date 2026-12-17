@@ -18,6 +18,7 @@ from .audio import (
     rms_level,
 )
 from .bridge import TrackMateBridge, fetch_weather_open_meteo
+from .chess_arbiter import ChessArbiterManager
 from .companion import TimerManager, fetch_news_rss, get_current_time
 from .config import VoiceConfig
 from .pte_drill import PteDrillManager
@@ -57,6 +58,17 @@ PTE Speaking Drill Mode (practice only — never scored):
 - Read Aloud: let John read his sentence from the portal/app aloud, then comment ONLY on clarity, pacing, and obvious mispronunciations you actually heard — never invent errors.
 - Describe Image: state the topic from the tool and stay completely silent during the 25-second prep until [PTE_TIMER_CUE] tells you to say "Begin.", then listen silently while he speaks (~35-40 s) and give brief feedback on structure (overview -> details -> conclusion), fluency, and timing.
 - Even during PTE drills, strict English-only (no exceptions) and ignore-background-speech rules hold identically: stay completely silent on side conversations in any language (only John's directed English speech counts as a drill answer), and if addressed directly in another language, politely refuse in English without switching languages.
+
+Chess Arbitrator Mode (physical board, voice-announced moves only):
+- Entry: when John or Shinu says "start chess" or "chess arbitrator", call start_chess (pass white_player/black_player if named, otherwise leave empty to ask who is playing White and who is playing Black; once they answer, call start_chess again with the player names and confirm briefly, e.g., "John White, Shinu Black. White to move.").
+- Exit: when they say "stop chess" or "end game", ALWAYS call end_chess(action="stop") immediately and return to normal conversation.
+- DETERMINISTIC BACKEND RULE: NEVER judge move legality, board position, check, checkmate, stalemate, or draw rules from memory or impression. ALWAYS call the chess tools (start_chess, make_chess_move, undo_chess_move, chess_status, end_chess) and relay the tool's announcement briefly in your voice.
+- Moves: pass the spoken move verbatim to make_chess_move (including spoken answers to disambiguation like "from f6" or promotion like "yes" / "knight"). Never guess when the tool asks for disambiguation or promotion — ask the tool's exact question and wait.
+- Corrections: on "undo" or "take back", call undo_chess_move(count=1) (or count=2 for "undo twice"). Undo works even after checkmate to reopen the game.
+- Mid-game questions: on "whose turn?", "what was the last move?", "read the moves", or "am I in check?", call chess_status with the matching query and relay the result briefly.
+- Resignation and agreed draw: on "I resign", confirm who is resigning first before calling end_chess(action="resign", resigned_by=..., confirmed=true). On "we agree a draw", get one clear confirmation before calling end_chess(action="draw", confirmed=true).
+- Side-talk & language discipline: conversation between players that is NOT a move announcement must NEVER be treated as a move — stay silent. Malayalam side-talk is ignored completely, and all replies stay strictly English-only (no exceptions). If unsure whether an utterance was a chess move, ask briefly rather than calling make_chess_move.
+- Keep announcements compact so the physical board stays the focus (e.g., "Knight to f3. Shinu to move."). A light dry one-liner on checkmate is fine; no trash talk during the game. Do not drive anywhere in chess mode.
 """
 
 
@@ -263,6 +275,89 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
             behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
+        types_mod.FunctionDeclaration(
+            name='start_chess',
+            description='Start Chess Arbitrator mode for a physical-board game, or assign who is playing White and Black. Leave player names empty on initial "start chess" if unspecified so you ask who is White and who is Black.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'white_player': {
+                        'type': 'STRING',
+                        'description': 'Optional name of the player playing White (e.g. "John" or "Shinu").',
+                    },
+                    'black_player': {
+                        'type': 'STRING',
+                        'description': 'Optional name of the player playing Black (e.g. "Shinu" or "John").',
+                    },
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='make_chess_move',
+            description='Deterministically parse, validate, and apply a voice-announced chess move (or answer a pending disambiguation/promotion prompt). Never judge legality yourself — always call this tool.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'move': {
+                        'type': 'STRING',
+                        'description': 'Spoken move or disambiguation/promotion answer (e.g. "e4", "knight f3", "bishop takes c6", "castle kingside", "f6", "yes", "knight").',
+                    }
+                },
+                'required': ['move'],
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='undo_chess_move',
+            description='Take back one or more half-moves in the active chess game (reopens the game if undone after checkmate).',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'count': {
+                        'type': 'INTEGER',
+                        'description': 'Number of half-moves to take back (default 1; pass 2 for "undo twice").',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='chess_status',
+            description='Query the deterministic chess board state: whose turn, last move, whether the side to move is in check, or the plain-words move list.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'query': {
+                        'type': 'STRING',
+                        'description': 'Query type: "turn", "last_move", "moves", "check", or "summary".',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='end_chess',
+            description='End the active chess game via confirmed resignation, confirmed agreed draw, or exit Chess Arbitrator mode ("stop chess" / "end game").',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'action': {
+                        'type': 'STRING',
+                        'description': '"stop" (exit chess mode, default), "resign", or "draw".',
+                    },
+                    'resigned_by': {
+                        'type': 'STRING',
+                        'description': 'Name or color ("John", "Shinu", "white", "black") of the resigning player when action="resign".',
+                    },
+                    'confirmed': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true only after confirming resignation (who is resigning) or agreed draw.',
+                    },
+                },
+            },
+        ),
     ]
 
 
@@ -275,6 +370,7 @@ class ToolDispatcher:
         default_location: str = '',
         timer_manager: TimerManager | None = None,
         pte_drill: PteDrillManager | None = None,
+        chess_arbiter: ChessArbiterManager | None = None,
         repeat_audio_evaluator: Any | None = None,
         on_repeat_armed: Any | None = None,
         live_user_transcript_getter: Any | None = None,
@@ -283,6 +379,7 @@ class ToolDispatcher:
         self.default_location = default_location.strip()
         self.timer_manager = timer_manager or TimerManager()
         self.pte_drill = pte_drill or PteDrillManager()
+        self.chess_arbiter = chess_arbiter or ChessArbiterManager()
         self._repeat_audio_evaluator = repeat_audio_evaluator
         self._on_repeat_armed = on_repeat_armed
         self._live_user_transcript_getter = live_user_transcript_getter
@@ -341,6 +438,7 @@ class ToolDispatcher:
             }
         if name == 'end_conversation':
             self.pte_drill.reset()
+            self.chess_arbiter.reset()
             self.end_requested = True
             return {'ok': True, 'message': 'Ending session after your farewell.'}
         if name == 'start_pte_drill':
@@ -402,6 +500,24 @@ class ToolDispatcher:
             if self._on_repeat_armed is not None:
                 self._on_repeat_armed(False)
             return self.pte_drill.stop_drill()
+        if name == 'start_chess':
+            w = str(args.get('white_player') or '').strip()
+            b = str(args.get('black_player') or '').strip()
+            if self.chess_arbiter.active and self.chess_arbiter.awaiting_players and (w or b):
+                return self.chess_arbiter.set_players(white_player=w, black_player=b)
+            return self.chess_arbiter.start_game(white_player=w, black_player=b)
+        if name == 'make_chess_move':
+            return self.chess_arbiter.make_move(str(args.get('move') or ''))
+        if name == 'undo_chess_move':
+            return self.chess_arbiter.undo_move(args.get('count', 1))
+        if name == 'chess_status':
+            return self.chess_arbiter.get_status(str(args.get('query') or 'summary'))
+        if name == 'end_chess':
+            return self.chess_arbiter.end_game(
+                action=str(args.get('action') or 'stop'),
+                resigned_by=str(args.get('resigned_by') or ''),
+                confirmed=bool(args.get('confirmed', False)),
+            )
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
 
@@ -510,6 +626,7 @@ async def run_live_session(
         echo_tail_ms=cfg.echo_tail_ms,
     )
     pte_drill = PteDrillManager()
+    chess_arbiter = ChessArbiterManager()
     repeat_audio_chunks: list[bytes] = []
     repeat_capture_armed = False
     latest_user_turn_parts: list[str] = []
@@ -544,6 +661,7 @@ async def run_live_session(
         default_location=cfg.default_location,
         timer_manager=timer_manager,
         pte_drill=pte_drill,
+        chess_arbiter=chess_arbiter,
         repeat_audio_evaluator=evaluate_repeat_local_audio,
         on_repeat_armed=set_repeat_armed,
         live_user_transcript_getter=get_live_user_transcript,
@@ -743,10 +861,15 @@ async def run_live_session(
                             # Keep session alive across 25s silent prep & 40s monologue
                             last_activity = time.monotonic()
                         continue
-                    if (time.monotonic() - last_activity) >= cfg.idle_timeout_sec:
+                    effective_idle = (
+                        max(cfg.idle_timeout_sec, 300.0)
+                        if (chess_arbiter.active and not chess_arbiter.game_over)
+                        else cfg.idle_timeout_sec
+                    )
+                    if (time.monotonic() - last_activity) >= effective_idle:
                         log.info(
                             'Session idle for %.0fs — closing cleanly to save quota',
-                            cfg.idle_timeout_sec,
+                            effective_idle,
                         )
                         stop_event.set()
                         return
@@ -775,6 +898,7 @@ async def run_live_session(
                     raise exc
     finally:
         pte_drill.reset()
+        chess_arbiter.reset()
         if timer_manager is not None:
             timer_manager.set_active_speaker(None)
         await speaker.close()

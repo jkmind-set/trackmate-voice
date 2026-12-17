@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, AudioSpeaker, rms_level
 from trackmate_voice.bridge import TrackMateBridge
+from trackmate_voice.chess_arbiter import ChessArbiterManager
 from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
 from trackmate_voice.config import VoiceConfig
 from trackmate_voice.kws_wake import format_keyword_label
@@ -342,7 +343,7 @@ class VoiceUnitTests(unittest.TestCase):
         )
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
-        self.assertEqual(len(by_name), 18)
+        self.assertEqual(len(by_name), 23)
         for blocking_tool in (
             'get_status',
             'list_rooms',
@@ -358,6 +359,11 @@ class VoiceUnitTests(unittest.TestCase):
             'retry_pte_item',
             'evaluate_repeat_sentence',
             'stop_pte_drill',
+            'start_chess',
+            'make_chess_move',
+            'undo_chess_move',
+            'chess_status',
+            'end_chess',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
         self.assertEqual(by_name['evaluate_repeat_sentence'].parameters.get('required'), ['spoken_text'])
@@ -778,6 +784,292 @@ class VoiceUnitTests(unittest.TestCase):
             self.assertFalse(mgr.active)
 
         asyncio.run(run_timing())
+
+    def test_chess_fools_mate_and_scholars_mate(self):
+        # Fool's mate: Black (Shinu) wins in 4 half-moves
+        arb = ChessArbiterManager()
+        intro = arb.start_game()
+        self.assertTrue(intro['ok'] and intro['ask_players'])
+        assign = arb.set_players('John', 'Shinu')
+        self.assertEqual(assign['announcement'], 'John White, Shinu Black. White to move.')
+
+        r1 = arb.make_move('f3')
+        self.assertTrue(r1['accepted'] and not r1['game_over'])
+        self.assertIn('Shinu to move', r1['announcement'])
+        r2 = arb.make_move('e5')
+        self.assertTrue(r2['accepted'])
+        r3 = arb.make_move('g4')
+        self.assertTrue(r3['accepted'])
+        r4 = arb.make_move('queen to h4')
+        self.assertTrue(r4['accepted'] and r4['checkmate'] and r4['game_over'])
+        self.assertEqual(r4['result'], '0-1')
+        self.assertEqual(r4['winner'], 'Shinu')
+        self.assertIn('Checkmate. Shinu wins.', r4['announcement'])
+        self.assertIn('[White "John"]', r4['pgn'])
+        self.assertIn('[Black "Shinu"]', r4['pgn'])
+        self.assertIn('Qh4#', r4['pgn'])
+
+        # Undo after checkmate reopens the game cleanly
+        u = arb.undo_move(1)
+        self.assertTrue(u['ok'] and u['reopened'] and not u['game_over'])
+        self.assertFalse(arb.game_over)
+        self.assertEqual(u['player_to_move'], 'Shinu')
+
+        # Scholar's mate: White (John) wins
+        arb.start_game('John', 'Shinu')
+        for mv in ('e4', 'e5', 'bishop to c4', 'knight c6', 'queen to h5', 'knight f6'):
+            res = arb.make_move(mv)
+            self.assertTrue(res['accepted'], mv)
+        mate = arb.make_move('queen takes f7')
+        self.assertTrue(mate['accepted'] and mate['checkmate'] and mate['game_over'])
+        self.assertEqual(mate['result'], '1-0')
+        self.assertEqual(mate['winner'], 'John')
+        self.assertIn('Checkmate. John wins.', mate['announcement'])
+
+    def test_chess_illegal_moves_preserve_position(self):
+        import chess
+
+        arb = ChessArbiterManager()
+        arb.start_game('John', 'Shinu')
+
+        # 1. Pawn moving 3 squares from start
+        fen_before = arb.board.fen()
+        bad_pawn = arb.make_move('pawn to e5')
+        self.assertFalse(bad_pawn['accepted'])
+        self.assertTrue(bad_pawn.get('illegal'))
+        self.assertEqual(arb.board.fen(), fen_before)
+        self.assertEqual(bad_pawn['player_to_move'], 'John')
+
+        # 2. Moving a pinned piece (leaves king in check)
+        arb.board = chess.Board('4k3/8/8/8/4r3/8/4R3/4K3 w - - 0 1')
+        fen_pin = arb.board.fen()
+        bad_pin = arb.make_move('rook to d2')
+        self.assertFalse(bad_pin['accepted'])
+        self.assertTrue(bad_pin.get('illegal'))
+        self.assertIn('check', bad_pin['reason'].lower())
+        self.assertEqual(arb.board.fen(), fen_pin)
+
+        # 3. Castling through check (Black rook on f8 attacks f1)
+        arb.board = chess.Board('4kr2/8/8/8/8/8/8/4K2R w K - 0 1')
+        fen_castle = arb.board.fen()
+        bad_castle = arb.make_move('castle kingside')
+        self.assertFalse(bad_castle['accepted'])
+        self.assertTrue(bad_castle.get('illegal'))
+        self.assertIn('check', bad_castle['reason'].lower())
+        self.assertEqual(arb.board.fen(), fen_castle)
+
+    def test_chess_castling_en_passant_and_promotion(self):
+        import chess
+
+        arb = ChessArbiterManager()
+        arb.start_game('John', 'Shinu')
+
+        # Castling kingside & queenside legal cases
+        arb.board = chess.Board('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1')
+        r_ks = arb.make_move('short castle')
+        self.assertTrue(r_ks['accepted'])
+        self.assertEqual(r_ks['move_san'], 'O-O')
+        self.assertIn('Castles kingside', r_ks['announcement'])
+
+        r_qs = arb.make_move('long castle')
+        self.assertTrue(r_qs['accepted'])
+        self.assertEqual(r_qs['move_san'], 'O-O-O')
+        self.assertIn('Castles queenside', r_qs['announcement'])
+
+        # En passant capture
+        arb.start_game('John', 'Shinu')
+        for mv in ('e4', 'a6', 'e5', 'd5'):
+            self.assertTrue(arb.make_move(mv)['accepted'], mv)
+        ep = arb.make_move('e takes d6')
+        self.assertTrue(ep['accepted'])
+        self.assertIn('en passant', ep['move_plain'].lower())
+
+        # Promotion with named piece
+        arb.start_game('John', 'Shinu')
+        arb.board = chess.Board('7k/4P3/8/8/8/8/8/4K3 w - - 0 1')
+        named_promo = arb.make_move('e8 knight')
+        self.assertTrue(named_promo['accepted'])
+        self.assertEqual(named_promo['move_uci'], 'e7e8n')
+        self.assertIn('promotes to knight', named_promo['move_plain'].lower())
+
+        # Promotion without named piece MUST ask ("Promote to queen?"), never assume silently
+        arb.start_game('John', 'Shinu')
+        arb.board = chess.Board('7k/4P3/8/8/8/8/8/4K3 w - - 0 1')
+        fen_before = arb.board.fen()
+        ask = arb.make_move('pawn to e8')
+        self.assertFalse(ask['accepted'])
+        self.assertTrue(ask.get('needs_promotion'))
+        self.assertEqual(ask['announcement'], 'Promote to queen?')
+        self.assertEqual(arb.board.fen(), fen_before)
+
+        # Answering "yes" promotes to queen
+        ans_q = arb.make_move('yes')
+        self.assertTrue(ans_q['accepted'])
+        self.assertEqual(ans_q['move_uci'], 'e7e8q')
+
+        # Undo and answer "no, not queen, rook" -> promotes to rook
+        arb.undo_move(1)
+        ask2 = arb.make_move('e8')
+        self.assertTrue(ask2.get('needs_promotion'))
+        ans_r = arb.make_move('no, not queen, rook')
+        self.assertTrue(ans_r['accepted'])
+        self.assertEqual(ans_r['move_uci'], 'e7e8r')
+
+    def test_chess_ambiguous_knight_prompts_disambiguation(self):
+        import chess
+
+        arb = ChessArbiterManager()
+        arb.start_game('John', 'Shinu')
+        # Classic Nbd7 / Nfd7 ambiguity for Black
+        arb.board = chess.Board('rnbqkb1r/ppp2ppp/4pn2/3p4/3P4/2N2N2/PPP1PPPP/R1BQKB1R b KQkq - 0 4')
+        fen_before = arb.board.fen()
+
+        amb = arb.make_move('knight d7')
+        self.assertFalse(amb['accepted'])
+        self.assertTrue(amb.get('needs_disambiguation'))
+        self.assertEqual(amb['candidates'], ['b8', 'f6'])
+        self.assertEqual(amb['announcement'], 'Knight from b8 or f6?')
+        self.assertEqual(arb.board.fen(), fen_before)
+
+        resolved = arb.make_move('from f6')
+        self.assertTrue(resolved['accepted'])
+        self.assertEqual(resolved['move_uci'], 'f6d7')
+        self.assertIn('John to move', resolved['announcement'])
+
+    def test_chess_spoken_forms_queries_undo_resign_draw_stalemate(self):
+        import chess
+
+        arb = ChessArbiterManager()
+        arb.start_game('John', 'Shinu')
+
+        # Spoken forms: "e four", "knight f three", "bishop takes c6", "castle kingside"
+        self.assertTrue(arb.make_move('e four')['accepted'])
+        self.assertTrue(arb.make_move('e five')['accepted'])
+        r_nf3 = arb.make_move('knight f three')
+        self.assertTrue(r_nf3['accepted'])
+        self.assertEqual(r_nf3['move_uci'], 'g1f3')
+        self.assertEqual(r_nf3['announcement'], 'Knight to f3. Shinu to move.')
+
+        self.assertTrue(arb.make_move('knight c six')['accepted'])
+        self.assertTrue(arb.make_move('bishop to b five')['accepted'])
+        self.assertTrue(arb.make_move('a six')['accepted'])
+        r_bxc6 = arb.make_move('bishop takes c6')
+        self.assertTrue(r_bxc6['accepted'])
+        self.assertEqual(r_bxc6['move_san'], 'Bxc6')
+        self.assertEqual(r_bxc6['announcement'], 'Bishop takes c6. Shinu to move.')
+
+        # Mid-game queries
+        self.assertIn('Shinu', arb.get_status('turn')['announcement'])
+        self.assertIn('Bishop takes c6', arb.get_status('last_move')['announcement'])
+        self.assertIn('not in check', arb.get_status('check')['announcement'])
+        self.assertEqual(len(arb.get_status('moves')['moves_plain']), 7)
+
+        # Undo once and undo twice
+        u1 = arb.undo_move(1)
+        self.assertEqual(u1['undone'], 1)
+        self.assertEqual(u1['player_to_move'], 'John')
+        u2 = arb.undo_move(2)
+        self.assertEqual(u2['undone'], 2)
+        self.assertEqual(len(arb.board.move_stack), 4)
+
+        # Resignation requires confirmation & who is resigning
+        r_unconf = arb.end_game(action='resign', resigned_by='', confirmed=False)
+        self.assertFalse(r_unconf['ok'])
+        self.assertTrue(r_unconf['needs_confirmation'])
+        self.assertFalse(arb.game_over)
+
+        r_conf = arb.end_game(action='resign', resigned_by='John', confirmed=True)
+        self.assertTrue(r_conf['ok'] and r_conf['game_over'])
+        self.assertEqual(r_conf['result'], '0-1')
+        self.assertEqual(r_conf['announcement'], 'John resigns. Shinu wins.')
+
+        # Agreed draw requires confirmation
+        arb.start_game('John', 'Shinu')
+        arb.make_move('e4')
+        d_unconf = arb.end_game(action='draw', confirmed=False)
+        self.assertFalse(d_unconf['ok'])
+        self.assertTrue(d_unconf['needs_confirmation'])
+        d_conf = arb.end_game(action='draw', confirmed=True)
+        self.assertTrue(d_conf['ok'] and d_conf['game_over'])
+        self.assertEqual(d_conf['result'], '1/2-1/2')
+
+        # Stalemate detection: Kh8, Kf7, Qg1 -> Qg6 leaves Black with no legal moves and not in check
+        arb.start_game('John', 'Shinu')
+        arb.board = chess.Board('7k/5K2/8/8/8/8/8/6Q1 w - - 0 1')
+        st = arb.make_move('queen to g6')
+        self.assertTrue(st['accepted'] and st['game_over'] and st['draw'])
+        self.assertEqual(st['termination'], 'stalemate')
+        self.assertEqual(st['result'], '1/2-1/2')
+        self.assertIn('Stalemate', st['announcement'])
+
+        # ToolDispatcher round-trip & clean exit
+        async def check_dispatcher_chess():
+            bridge = TrackMateBridge(bridge_url='http://127.0.0.1:1', api_token='')
+            disp = ToolDispatcher(bridge)
+            s0 = await disp.execute('start_chess', {})
+            self.assertTrue(s0['ask_players'])
+            s1 = await disp.execute('start_chess', {'white_player': 'John', 'black_player': 'Shinu'})
+            self.assertEqual(s1['announcement'], 'John White, Shinu Black. White to move.')
+            m1 = await disp.execute('make_chess_move', {'move': 'e four'})
+            self.assertTrue(m1['accepted'])
+            q1 = await disp.execute('chess_status', {'query': 'last_move'})
+            self.assertIn('Pawn to e4', q1['announcement'])
+            ex = await disp.execute('end_chess', {'action': 'stop'})
+            self.assertTrue(ex['ok'] and not ex['active'])
+            self.assertFalse(disp.chess_arbiter.active)
+
+        asyncio.run(check_dispatcher_chess())
+
+    def test_chess_wake_collision_and_side_talk_english_guard(self):
+        # No chess entry/exit/move phrase may collide with DEFAULT_VAD_WAKE_PHRASES
+        for chess_phrase in (
+            'start chess',
+            'chess arbitrator',
+            'stop chess',
+            'end game',
+            'checkmate',
+            'stalemate',
+            'e four',
+            'pawn to e4',
+            'knight f three',
+            'bishop takes c6',
+            'queen to d1',
+            'castle kingside',
+            'castle queenside',
+            'short castle',
+            'long castle',
+            'undo',
+            'take back',
+            'I resign',
+            'we agree a draw',
+            'whose turn is it',
+            'am I in check',
+        ):
+            self.assertEqual(
+                match_wake_phrase(chess_phrase, DEFAULT_VAD_WAKE_PHRASES),
+                '',
+                f'Chess phrase collided with wake word: {chess_phrase}',
+            )
+
+        # Malayalam / non-move side-talk during a game never applies a move and stays English
+        arb = ChessArbiterManager()
+        arb.start_game('John', 'Shinu')
+        fen_start = arb.board.fen()
+        for side_talk in (
+            'ente chaya evideya',
+            'what is for dinner tonight',
+            'shinu pass the water please',
+        ):
+            res = arb.make_move(side_talk)
+            self.assertFalse(res['accepted'])
+            self.assertEqual(arb.board.fen(), fen_start)
+            self.assertIn('John to move', res['announcement'])
+
+        # System instruction explicitly pins English-only & Malayalam side-talk ignore in chess mode
+        self.assertIn('Chess Arbitrator Mode', SYSTEM_INSTRUCTION)
+        self.assertIn('Malayalam side-talk is ignored completely', SYSTEM_INSTRUCTION)
+        self.assertIn('strictly English-only (no exceptions)', SYSTEM_INSTRUCTION)
+        self.assertIn('NEVER judge move legality', SYSTEM_INSTRUCTION)
 
 
 if __name__ == '__main__':
