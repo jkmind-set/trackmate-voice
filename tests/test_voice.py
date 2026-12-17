@@ -359,6 +359,7 @@ class VoiceUnitTests(unittest.TestCase):
             'stop_pte_drill',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
+        self.assertEqual(by_name['evaluate_repeat_sentence'].parameters.get('required'), ['spoken_text'])
         for non_blocking_tool in (
             'go_to_room',
             'stop_robot',
@@ -572,6 +573,38 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertEqual(shinu_by_before['clarity_tips'], [])
         self.assertIn({'expected': 'before', 'heard': 'by'}, shinu_by_before['substitutions'])
 
+        # (c) Digit <-> number-word equivalence ("15" == "fifteen")
+        num_eq = reconcile_repeat_diff(
+            target='The new train reduces our commute by fifteen minutes.',
+            moonshine_heard='The new train reduces our commute by 15 minutes.',
+            gemini_heard='The new train reduces our commute by fifteen minutes.',
+        )
+        self.assertTrue(num_eq['exact_match'])
+        self.assertEqual(num_eq['substitutions'], [])
+        self.assertEqual(num_eq['clarity_tips'], [])
+
+        # (d) ToolDispatcher falls back to live_user_transcript_getter if spoken_text omitted
+        async def check_live_transcript_fallback():
+            bridge = TrackMateBridge(bridge_url='http://127.0.0.1:1', api_token='')
+            m2 = PteDrillManager()
+            m2.start_drill('repeat_sentence')
+            m2.current_item = {'tier': 2, 'sentence': coastal_target, 'word_count': 11}
+
+            async def fake_moon():
+                return 'Postal cities are investing heavily in public transport to cut congestion.'
+
+            disp = ToolDispatcher(
+                bridge,
+                pte_drill=m2,
+                repeat_audio_evaluator=fake_moon,
+                live_user_transcript_getter=lambda: coastal_target,
+            )
+            res = await disp.execute('evaluate_repeat_sentence', {})
+            self.assertEqual(res['substitutions'], [])
+            self.assertEqual([t['word'] for t in res['clarity_tips']], ['coastal'])
+
+        asyncio.run(check_live_transcript_fallback())
+
     def test_pte_shinu_too_long_difficulty_control_and_step_up(self):
         # All Tier 1 sentences must be short (8-9 words)
         for s in REPEAT_SENTENCE_BANK[1]:
@@ -626,6 +659,8 @@ class VoiceUnitTests(unittest.TestCase):
         # System instruction explicitly instructs Gemini to pass difficulty through
         self.assertIn('difficulty="easy"', SYSTEM_INSTRUCTION)
         self.assertIn('difficulty="harder"', SYSTEM_INSTRUCTION)
+        self.assertIn('OMIT difficulty on plain', SYSTEM_INSTRUCTION)
+        self.assertIn('we are done', SYSTEM_INSTRUCTION)
 
         # 3. Switch to Read Aloud
         ra = mgr.next_item('read_aloud')

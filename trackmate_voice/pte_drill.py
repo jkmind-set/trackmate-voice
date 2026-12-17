@@ -149,9 +149,48 @@ def contains_score_language(text: str) -> bool:
     return any(p.search(text) for p in _SCORE_PATTERNS)
 
 
+_DIGIT_WORDS: dict[str, str] = {
+    '0': 'zero',
+    '1': 'one',
+    '2': 'two',
+    '3': 'three',
+    '4': 'four',
+    '5': 'five',
+    '6': 'six',
+    '7': 'seven',
+    '8': 'eight',
+    '9': 'nine',
+    '10': 'ten',
+    '11': 'eleven',
+    '12': 'twelve',
+    '13': 'thirteen',
+    '14': 'fourteen',
+    '15': 'fifteen',
+    '16': 'sixteen',
+    '17': 'seventeen',
+    '18': 'eighteen',
+    '19': 'nineteen',
+    '20': 'twenty',
+    '30': 'thirty',
+    '40': 'forty',
+    '50': 'fifty',
+    '60': 'sixty',
+    '70': 'seventy',
+    '80': 'eighty',
+    '90': 'ninety',
+    '100': 'hundred',
+}
+
+
 def _norm_words(text: str) -> list[str]:
     cleaned = re.sub(r"[^a-z0-9'\s]", ' ', (text or '').lower())
-    return [w.strip("'") for w in cleaned.split() if w.strip("'")]
+    out: list[str] = []
+    for raw in cleaned.split():
+        tok = raw.strip("'")
+        if not tok:
+            continue
+        out.append(_DIGIT_WORDS.get(tok, tok))
+    return out
 
 
 def _levenshtein(a: str, b: str) -> int:

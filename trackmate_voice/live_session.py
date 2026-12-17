@@ -47,10 +47,10 @@ Guidelines:
 
 PTE Speaking Drill Mode (practice only — never scored):
 - When John says "start PTE drill" or "PTE practice", call start_pte_drill (pass the drill name if he specified Repeat Sentence, Read Aloud, or Describe Image; otherwise leave drill empty so you ask which one he wants, noting Repeat Sentence is the default).
-- When the user asks for the NEXT new sentence/topic or switches drill, call next_pte_item.
-- Difficulty control: when the user says "too long", "shorter", "easier one", or similar, ALWAYS pass difficulty="easy" to next_pte_item (NEVER call next_pte_item without difficulty — it must drop straight to a short 8-9 word Tier 1 sentence and stay there). When they ask for "harder" or "longer", pass difficulty="harder" to step up one tier.
+- When the user asks for the NEXT new sentence/topic ("next", "move on", "yes") or switches drill, call next_pte_item — OMIT difficulty on plain "next" / "move on" so normal gentle ramping (or an existing lock) works.
+- Difficulty control: pass difficulty="easy" ONLY when the user explicitly says "too long", "shorter", "easier one", or similar (never call plain next_pte_item after "too long" — it must drop straight to a short 8-9 word Tier 1 sentence and stay there). Pass difficulty="harder" ONLY when they explicitly ask for "harder" or "longer" to step up one tier.
 - When John says "retry", "try again", "repeat that", "say it again", or "go back to the one I failed", NEVER call next_pte_item — ALWAYS call retry_pte_item (with which="current", "previous", "first", or a round number) and re-read that exact sentence without advancing.
-- When John says "stop drill" or "end drill", call stop_pte_drill immediately and return to normal conversation with no further drill prompts.
+- When the user says "stop drill", "end drill", "we are done", "I'm done", or "that's enough", ALWAYS call stop_pte_drill immediately (never just say drill mode is stopped without calling the tool) and return to normal conversation with no further drill prompts.
 - Be patient during drills: wait silently while John pauses mid-sentence to recall words — NEVER interrupt him with "take your time" or jump in before he finishes.
 - NEVER state, estimate, or imply a PTE score, band, numeric rating, or pass/fail judgement. Feedback must be descriptive only, 2 to 3 short sentences, and mention once per session that scored mocks live in his practice portal.
 - Repeat Sentence: speak ONLY the exact sentence from the tool once at a steady pace, wait silently until John finishes repeating it, then ALWAYS call evaluate_repeat_sentence BEFORE giving feedback. Report strictly the reconciled confirmed_errors / clarity_tips split returned by evaluate_repeat_sentence and nothing more: report confirmed_errors (missing_words, substitutions, extra_words) as errors; report clarity_tips ONLY as an articulation/clarity tip (e.g., "'coastal' came through a bit unclear at this distance") — NEVER say "you said X" for a clarity tip; and NEVER call an attempt "perfect" or say "you nailed it" if exact_match is false (even when only clarity_tips remain). Offer "retry" or "next".
@@ -212,7 +212,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='next_pte_item',
-            description='Advance to a NEW PTE drill sentence/topic or switch drill. ALWAYS set difficulty="easy" if the user says "too long", "shorter", or "easier" (drops immediately to 8-9 word Tier 1 and stays there), or difficulty="harder" if they ask for harder/longer. Do NOT call this for retries — use retry_pte_item instead.',
+            description='Advance to a NEW PTE drill sentence/topic or switch drill. OMIT difficulty on plain "next" / "move on" / "yes". Pass difficulty="easy" ONLY if the user explicitly says "too long", "shorter", or "easier", or difficulty="harder" ONLY if they explicitly ask for harder/longer. Do NOT call this for retries — use retry_pte_item instead.',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
@@ -223,7 +223,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     },
                     'difficulty': {
                         'type': 'STRING',
-                        'description': 'Explicit difficulty override for Repeat Sentence: "easy" (shorter/too long -> Tier 1), "medium", "hard", or "harder" (step up one tier).',
+                        'description': 'ONLY set when user explicitly requests a change: "easy" (too long/shorter -> Tier 1), "medium", "hard", or "harder" (step up one tier). Omit on plain "next" / "move on".',
                     },
                 },
             },
@@ -244,21 +244,22 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='evaluate_repeat_sentence',
-            description='Deterministically verify John\'s Repeat Sentence attempt word-for-word against the target sentence using unbiased local ASR and exact word diff. ALWAYS call this after John repeats a sentence BEFORE giving feedback.',
+            description='Deterministically verify the Repeat Sentence attempt word-for-word against the target sentence using dual-ear reconciliation. ALWAYS call this after the user repeats a sentence BEFORE giving feedback, passing spoken_text.',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
                 'properties': {
                     'spoken_text': {
                         'type': 'STRING',
-                        'description': 'What you heard John say (used only as fallback if local audio buffer is unavailable).',
+                        'description': 'Exact words you heard the user repeat.',
                     }
                 },
+                'required': ['spoken_text'],
             },
         ),
         types_mod.FunctionDeclaration(
             name='stop_pte_drill',
-            description='Exit PTE speaking drill mode cleanly and return to normal TrackMate conversation.',
+            description='Exit PTE speaking drill mode cleanly and return to normal TrackMate conversation. Always call on "stop drill", "end drill", "we are done", or "I\'m done".',
             behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
@@ -276,6 +277,7 @@ class ToolDispatcher:
         pte_drill: PteDrillManager | None = None,
         repeat_audio_evaluator: Any | None = None,
         on_repeat_armed: Any | None = None,
+        live_user_transcript_getter: Any | None = None,
     ) -> None:
         self.bridge = bridge
         self.default_location = default_location.strip()
@@ -283,6 +285,7 @@ class ToolDispatcher:
         self.pte_drill = pte_drill or PteDrillManager()
         self._repeat_audio_evaluator = repeat_audio_evaluator
         self._on_repeat_armed = on_repeat_armed
+        self._live_user_transcript_getter = live_user_transcript_getter
         self.end_requested = False
 
     async def execute(
@@ -363,6 +366,8 @@ class ToolDispatcher:
             return res
         if name == 'evaluate_repeat_sentence':
             fallback_text = str(args.get('spoken_text') or '').strip()
+            if not fallback_text and self._live_user_transcript_getter is not None:
+                fallback_text = str(self._live_user_transcript_getter() or '').strip()
             if self._repeat_audio_evaluator is not None:
                 local_heard = await self._repeat_audio_evaluator()
                 if local_heard:
@@ -507,6 +512,10 @@ async def run_live_session(
     pte_drill = PteDrillManager()
     repeat_audio_chunks: list[bytes] = []
     repeat_capture_armed = False
+    latest_user_turn_parts: list[str] = []
+
+    def get_live_user_transcript() -> str:
+        return ' '.join(latest_user_turn_parts).strip()
 
     def set_repeat_armed(armed: bool) -> None:
         nonlocal repeat_capture_armed
@@ -537,6 +546,7 @@ async def run_live_session(
         pte_drill=pte_drill,
         repeat_audio_evaluator=evaluate_repeat_local_audio,
         on_repeat_armed=set_repeat_armed,
+        live_user_transcript_getter=get_live_user_transcript,
     )
     stop_event = asyncio.Event()
     last_activity = time.monotonic()
@@ -622,7 +632,7 @@ async def run_live_session(
 
             async def receiver() -> None:
                 nonlocal last_activity
-                user_turn_parts: list[str] = []
+                user_turn_parts = latest_user_turn_parts
                 model_turn_parts: list[str] = []
                 while not stop_event.is_set():
                     async for msg in session.receive():
