@@ -1401,6 +1401,37 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertEqual(len(arb.board.move_stack), 0)
         self.assertEqual(arb.board.turn, chess.WHITE)
 
+        # Regression (18 Dec 22:00 live bug): undo(count=2) while an engine move is PENDING
+        # must count the discarded pending move as 1 of the 2 pops and land on WHITE (John), never BLACK!
+        arb.make_move('e4')
+        arb.confirm_engine_move('done')
+        arb.make_move('knight f3')
+        arb.confirm_engine_move('done')
+        arb.make_move('h3')
+        arb.confirm_engine_move('done')
+        # Now John mis-announces Nh4 -> engine computes pending reply (unpushed)
+        m_nh4 = arb.make_move('knight to h4')
+        self.assertTrue(m_nh4['accepted'] and m_nh4['pending_engine_confirmation'])
+        u_fix = arb.undo_move(count=2)
+        self.assertTrue(u_fix['ok'])
+        self.assertEqual(arb.board.turn, chess.WHITE)  # MUST be John's turn!
+        self.assertEqual(len(arb.board.move_stack), 6)  # Kept Black's prior confirmed move intact!
+        # Now Nf3->h2 succeeds immediately!
+        m_nh2 = arb.make_move('knight from f3 to h2')
+        self.assertTrue(m_nh2['accepted'])
+        self.assertEqual(m_nh2['move_uci'], 'f3h2')
+        arb.confirm_engine_move('done')
+
+        # Turn-mismatch guard: if explicit single undo leaves board on TrackMate's turn,
+        # make_move refuses with turn_mismatch instead of validating John's move as Black!
+        arb.undo_move(single=True)
+        self.assertEqual(arb.board.turn, chess.BLACK)
+        tm = arb.make_move('pawn to a4')
+        self.assertFalse(tm['accepted'])
+        self.assertTrue(tm.get('turn_mismatch'))
+        self.assertIn('my turn', tm['announcement'].lower())
+        arb.undo_move(single=True)  # back to White
+
         # Undo after checkmate reopens the game in opponent mode
         arb.board = chess.Board()
         for uci in ('f2f3', 'e7e5', 'g2g4', 'd8h4'):

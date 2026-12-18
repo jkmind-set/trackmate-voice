@@ -1112,6 +1112,20 @@ class ChessArbiterManager:
                 ),
             }
 
+        # Opponent turn-mismatch guard: never silently validate John's move as TrackMate's colour!
+        if self.mode == 'opponent' and self.board.turn != self.human_color:
+            return {
+                'ok': False,
+                'accepted': False,
+                'turn_mismatch': True,
+                'side_to_move': self._color_word(self.board.turn).lower(),
+                'player_to_move': self._side_name(self.board.turn),
+                'announcement': (
+                    'Hold on — the board is currently on my turn, not yours. '
+                    'Say undo once to return to your turn, or ask me to check the board.'
+                ),
+            }
+
         if self.pending_promotion is not None:
             return self._resolve_pending_promotion(raw)
 
@@ -1384,6 +1398,10 @@ class ChessArbiterManager:
                 n = 1 if (single or count is None) else max(1, int(count))
             except (TypeError, ValueError):
                 n = 1
+            if self.mode == 'opponent' and cleared_pending and not single and n >= 2:
+                # Pending engine move was unpushed and already discarded above; count it as 1 of
+                # the requested half-moves so undo(count=2) lands cleanly back on the human's turn.
+                n -= 1
 
         reopened = self.game_over
         if reopened and self.termination in ('resignation', 'agreed_draw') and n == 1:
