@@ -137,16 +137,22 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
     )
     timers = _make_timer_manager(cfg)
     pte_drill = PteDrillManager()
-    chess_arbiter = ChessArbiterManager()
-    await run_live_session(
-        cfg,
-        bridge,
-        play_chimes=True,
-        greeting_text=greeting,
-        timer_manager=timers,
-        pte_drill=pte_drill,
-        chess_arbiter=chess_arbiter,
+    chess_arbiter = ChessArbiterManager(
+        default_elo=cfg.chess_default_elo,
+        stockfish_path=cfg.stockfish_path,
     )
+    try:
+        await run_live_session(
+            cfg,
+            bridge,
+            play_chimes=True,
+            greeting_text=greeting,
+            timer_manager=timers,
+            pte_drill=pte_drill,
+            chess_arbiter=chess_arbiter,
+        )
+    finally:
+        chess_arbiter.close_engine()
 
 
 async def _race_local_and_wonderecho(cfg: VoiceConfig, local_coro_factory) -> str:
@@ -215,7 +221,10 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
     )
     timers = _make_timer_manager(cfg)
     pte_drill = PteDrillManager()
-    chess_arbiter = ChessArbiterManager()
+    chess_arbiter = ChessArbiterManager(
+        default_elo=cfg.chess_default_elo,
+        stockfish_path=cfg.stockfish_path,
+    )
     detector = VadAsrWakeDetector(
         vad_model_path=cfg.vad_model_path,
         asr_model_dir=cfg.asr_model_dir,
@@ -224,27 +233,30 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
         min_silence_sec=cfg.vad_min_silence_sec,
         log_transcripts=cfg.vad_log_transcripts,
     )
-    while True:
-        try:
-            matched = await _wait_for_vad_asr_hybrid_wakeup(cfg, detector)
-            if not matched:
-                await asyncio.sleep(0.5)
-                continue
-            log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
-            await run_live_session(
-                cfg,
-                bridge,
-                play_chimes=True,
-                timer_manager=timers,
-                local_transcriber=detector.transcribe_samples,
-                pte_drill=pte_drill,
-                chess_arbiter=chess_arbiter,
-            )
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            log.error('VAD-ASR voice loop error: %s', exc)
-            await asyncio.sleep(3.0)
+    try:
+        while True:
+            try:
+                matched = await _wait_for_vad_asr_hybrid_wakeup(cfg, detector)
+                if not matched:
+                    await asyncio.sleep(0.5)
+                    continue
+                log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
+                await run_live_session(
+                    cfg,
+                    bridge,
+                    play_chimes=True,
+                    timer_manager=timers,
+                    local_transcriber=detector.transcribe_samples,
+                    pte_drill=pte_drill,
+                    chess_arbiter=chess_arbiter,
+                )
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:
+                log.error('VAD-ASR voice loop error: %s', exc)
+                await asyncio.sleep(3.0)
+    finally:
+        chess_arbiter.close_engine()
 
 
 async def _mode_test_vad_asr(cfg: VoiceConfig) -> None:
@@ -272,33 +284,39 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
     )
     timers = _make_timer_manager(cfg)
     pte_drill = PteDrillManager()
-    chess_arbiter = ChessArbiterManager()
+    chess_arbiter = ChessArbiterManager(
+        default_elo=cfg.chess_default_elo,
+        stockfish_path=cfg.stockfish_path,
+    )
     detector = KwsWakeDetector(
         model_dir=cfg.kws_model_dir,
         phrases=cfg.wake_words,
         keywords_score=cfg.kws_score,
         keywords_threshold=cfg.kws_threshold,
     )
-    while True:
-        try:
-            matched = await _wait_for_hybrid_wakeup(cfg, detector)
-            if not matched:
-                await asyncio.sleep(0.5)
-                continue
-            log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
-            await run_live_session(
-                cfg,
-                bridge,
-                play_chimes=True,
-                timer_manager=timers,
-                pte_drill=pte_drill,
-                chess_arbiter=chess_arbiter,
-            )
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            log.error('KWS voice loop error: %s', exc)
-            await asyncio.sleep(3.0)
+    try:
+        while True:
+            try:
+                matched = await _wait_for_hybrid_wakeup(cfg, detector)
+                if not matched:
+                    await asyncio.sleep(0.5)
+                    continue
+                log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
+                await run_live_session(
+                    cfg,
+                    bridge,
+                    play_chimes=True,
+                    timer_manager=timers,
+                    pte_drill=pte_drill,
+                    chess_arbiter=chess_arbiter,
+                )
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:
+                log.error('KWS voice loop error: %s', exc)
+                await asyncio.sleep(3.0)
+    finally:
+        chess_arbiter.close_engine()
 
 
 async def _mode_test_kws(cfg: VoiceConfig) -> None:
@@ -324,24 +342,30 @@ async def _mode_wonderecho(cfg: VoiceConfig) -> None:
     )
     timers = _make_timer_manager(cfg)
     pte_drill = PteDrillManager()
-    chess_arbiter = ChessArbiterManager()
-    while True:
-        try:
-            await wait_for_wakeup(cfg.wonderecho_port, cfg.wonderecho_baud)
-            log.info('Wake word detected! Starting Gemini Live session...')
-            await run_live_session(
-                cfg,
-                bridge,
-                play_chimes=True,
-                timer_manager=timers,
-                pte_drill=pte_drill,
-                chess_arbiter=chess_arbiter,
-            )
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            log.error('Voice loop error: %s', exc)
-            await asyncio.sleep(3.0)
+    chess_arbiter = ChessArbiterManager(
+        default_elo=cfg.chess_default_elo,
+        stockfish_path=cfg.stockfish_path,
+    )
+    try:
+        while True:
+            try:
+                await wait_for_wakeup(cfg.wonderecho_port, cfg.wonderecho_baud)
+                log.info('Wake word detected! Starting Gemini Live session...')
+                await run_live_session(
+                    cfg,
+                    bridge,
+                    play_chimes=True,
+                    timer_manager=timers,
+                    pte_drill=pte_drill,
+                    chess_arbiter=chess_arbiter,
+                )
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:
+                log.error('Voice loop error: %s', exc)
+                await asyncio.sleep(3.0)
+    finally:
+        chess_arbiter.close_engine()
 
 
 def main() -> None:

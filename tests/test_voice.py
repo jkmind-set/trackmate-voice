@@ -9,6 +9,10 @@ from types import SimpleNamespace
 from trackmate_voice.audio import ALARM_CHIME_PCM, SLEEP_CHIME_PCM, WAKE_CHIME_PCM, AudioSpeaker, rms_level
 from trackmate_voice.bridge import TrackMateBridge
 from trackmate_voice.chess_arbiter import ChessArbiterManager
+from trackmate_voice.chess_engine import (
+    StockfishOpponentEngine,
+    describe_move_dictation,
+)
 from trackmate_voice.companion import TimerManager, get_current_time, parse_rss_headlines
 from trackmate_voice.config import VoiceConfig
 from trackmate_voice.kws_wake import format_keyword_label
@@ -346,7 +350,7 @@ class VoiceUnitTests(unittest.TestCase):
         )
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
-        self.assertEqual(len(by_name), 23)
+        self.assertEqual(len(by_name), 28)
         for blocking_tool in (
             'get_status',
             'list_rooms',
@@ -367,6 +371,11 @@ class VoiceUnitTests(unittest.TestCase):
             'undo_chess_move',
             'chess_status',
             'end_chess',
+            'start_chess_opponent',
+            'confirm_chess_move',
+            'adjust_chess_rating',
+            'chess_hint',
+            'chess_review',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
         self.assertEqual(by_name['evaluate_repeat_sentence'].parameters.get('required'), ['spoken_text'])
@@ -1196,6 +1205,290 @@ class VoiceUnitTests(unittest.TestCase):
             self.assertEqual(build_active_state_context(arb, pte), '')
 
         asyncio.run(check_explicit_clear())
+
+    def test_chess_opponent_elo_mapping_dictate_wait_undo_hint_and_resilience(self):
+        import chess
+        import chess.engine
+        import random
+
+        class _FakeOpt:
+            def __init__(self, mn=None, mx=None):
+                self.min = mn
+                self.max = mx
+
+        class _FakeScore:
+            def __init__(self, cp_white: int):
+                self._cp = cp_white
+
+            def pov(self, color: chess.Color):
+                val = self._cp if color == chess.WHITE else -self._cp
+                return SimpleNamespace(score=lambda mate_score=10000: val, mate=lambda: None)
+
+        class _FakeStockfish:
+            def __init__(self, *, uci_min: int = 1320, eval_white_cp: int = 0, crash_once: bool = False):
+                self.id = {'name': 'MockStockfish'}
+                self.options = {
+                    'Threads': _FakeOpt(1, 64),
+                    'Hash': _FakeOpt(1, 1024),
+                    'Skill Level': _FakeOpt(0, 20),
+                    'UCI_LimitStrength': _FakeOpt(),
+                    'UCI_Elo': _FakeOpt(uci_min, 2850),
+                }
+                self.configured: list[dict] = []
+                self.current_opts: dict = {}
+                self.quit_called = False
+                self._eval_white_cp = eval_white_cp
+                self._crash_once = crash_once
+
+            def configure(self, opts: dict):
+                self.configured.append(dict(opts))
+                self.current_opts.update(opts)
+
+            def play(self, board: chess.Board, limit):
+                if self._crash_once:
+                    self._crash_once = False
+                    raise chess.engine.EngineTerminatedError('simulated crash')
+                mv = next(iter(board.legal_moves))
+                return SimpleNamespace(move=mv)
+
+            def analyse(self, board: chess.Board, limit, multipv: int = 1):
+                if self._crash_once:
+                    self._crash_once = False
+                    raise chess.engine.EngineTerminatedError('simulated crash')
+                moves = list(board.legal_moves)[:max(1, multipv)]
+                out = []
+                for idx, mv in enumerate(moves):
+                    out.append({'pv': [mv], 'score': _FakeScore(self._eval_white_cp - idx * 40)})
+                return out if multipv > 1 else out[0]
+
+            def quit(self):
+                self.quit_called = True
+
+        # 1. Elo >= 1320 uses UCI_LimitStrength + UCI_Elo; Elo < 1320 NEVER sets sub-1320 UCI_Elo
+        created: list[_FakeStockfish] = []
+
+        def factory_1320(_path: str):
+            eng = _FakeStockfish(uci_min=1320)
+            created.append(eng)
+            return eng
+
+        # Patch binary finder by pointing binary_path to sys.executable (guaranteed executable file)
+        import sys as _sys
+
+        eng_ctrl = StockfishOpponentEngine(
+            binary_path=_sys.executable,
+            engine_factory=factory_1320,
+            rng=random.Random(42),
+        )
+        b = chess.Board()
+        mv_hi, meta_hi = eng_ctrl.choose_move(b, elo=1500)
+        self.assertIn(mv_hi, b.legal_moves)
+        self.assertTrue(meta_hi['used_uci_elo'])
+        self.assertEqual(created[0].current_opts.get('UCI_LimitStrength'), True)
+        self.assertEqual(created[0].current_opts.get('UCI_Elo'), 1500)
+
+        # Sub-1320 path must NOT set UCI_Elo and must set UCI_LimitStrength=False + Skill Level
+        created[0].configured.clear()
+        mv_lo, meta_lo = eng_ctrl.choose_move(b, elo=950)
+        self.assertIn(mv_lo, b.legal_moves)
+        self.assertFalse(meta_lo['used_uci_elo'])
+        self.assertTrue(meta_lo['approximate'])
+        for cfg_call in created[0].configured:
+            self.assertNotIn('UCI_Elo', cfg_call)
+        self.assertEqual(created[0].current_opts.get('UCI_LimitStrength'), False)
+        self.assertIn('Skill Level', created[0].current_opts)
+
+        # Engine with Debian Stockfish 15.1 min=1350 safely routes 1330 to sub-floor instead of invalid UCI_Elo
+        created_15: list[_FakeStockfish] = []
+        eng_15 = StockfishOpponentEngine(
+            binary_path=_sys.executable,
+            engine_factory=lambda _p: (created_15.append(_FakeStockfish(uci_min=1350)) or created_15[-1]),
+            rng=random.Random(7),
+        )
+        _, meta_1330 = eng_15.choose_move(b, elo=1330)
+        self.assertFalse(meta_1330['used_uci_elo'])
+        self.assertEqual(eng_15.uci_elo_floor, 1350)
+        eng_15.close()
+        self.assertTrue(created_15[0].quit_called)
+
+        # 2. Opponent start defaults, overrides, stronger/weaker clamping, dictate-then-wait, undo, hint
+        opp_instances: list[_FakeStockfish] = []
+
+        def opp_factory(_path: str):
+            # eval_white_cp=-200 means Black (engine) is ahead by +200 cp -> declines draw!
+            inst = _FakeStockfish(uci_min=1320, eval_white_cp=-200)
+            opp_instances.append(inst)
+            return inst
+
+        arb = ChessArbiterManager(
+            default_elo=1400,
+            engine=StockfishOpponentEngine(
+                binary_path=_sys.executable,
+                engine_factory=opp_factory,
+                rng=random.Random(1),
+            ),
+        )
+        # Default start: White=John, Black=TrackMate at 1400
+        s0 = arb.start_opponent_game()
+        self.assertTrue(s0['ok'] and s0['mode'] == 'opponent')
+        self.assertEqual(s0['human_color'], 'white')
+        self.assertEqual(s0['elo'], 1400)
+        self.assertIn('You are White, I am Black at 1400', s0['announcement'])
+
+        # Voice rating/colour override: Black at 1600 -> TrackMate dictates White's opening move & waits
+        s_blk = arb.start_opponent_game(human_color='black', elo=1600)
+        self.assertTrue(s_blk['ok'] and s_blk['pending_engine_confirmation'])
+        self.assertEqual(s_blk['elo'], 1600)
+        self.assertIn('My move:', s_blk['announcement'])
+        self.assertIn('from ', s_blk['engine_move_dictation'])
+
+        # Start fresh as White at 1400 for full dictate-then-wait + undo + hint test
+        arb.start_opponent_game(human_color='white', elo=1400)
+        m1 = arb.make_move('e4')
+        self.assertTrue(m1['accepted'] and m1['pending_engine_confirmation'])
+        self.assertEqual(len(arb.board.move_stack), 1)  # Engine move held unpushed until "Done"
+        self.assertIn('My move:', m1['announcement'])
+
+        # "Repeat" re-dictates without changing board
+        rep = arb.confirm_engine_move('repeat')
+        self.assertTrue(rep['ok'] and rep['pending_engine_confirmation'])
+        self.assertEqual(rep['engine_move_dictation'], m1['engine_move_dictation'])
+        self.assertEqual(len(arb.board.move_stack), 1)
+
+        # John's move input MUST NOT be accepted while engine move is pending confirmation!
+        blocked = arb.make_move('knight f3')
+        self.assertFalse(blocked['accepted'])
+        self.assertTrue(blocked['pending_engine_confirmation'])
+        self.assertEqual(len(arb.board.move_stack), 1)
+
+        # "Done" commits engine move and hands turn back to John
+        done = arb.confirm_engine_move('done')
+        self.assertTrue(done['ok'] and done['confirmed'] and not done['pending_engine_confirmation'])
+        self.assertEqual(len(arb.board.move_stack), 2)
+        self.assertEqual(arb.board.turn, chess.WHITE)
+
+        # Strength adjustment (+100 / -100) and clamping (400..2850)
+        self.assertEqual(arb.adjust_rating(direction='stronger')['elo'], 1500)
+        self.assertEqual(arb.adjust_rating(direction='weaker')['elo'], 1400)
+        self.assertEqual(arb.adjust_rating(elo=9999)['elo'], 2850)
+        self.assertEqual(arb.adjust_rating(elo=50)['elo'], 400)
+        arb.adjust_rating(elo=1450)
+
+        # Hint runs in a SEPARATE full-strength instance and MUST NOT alter opponent engine options!
+        opp_eng = opp_instances[0]
+        opp_opts_before = dict(opp_eng.current_opts)
+        instances_before = len(opp_instances)
+        hint = arb.get_hint()
+        self.assertTrue(hint['ok'] and hint['is_hint'])
+        self.assertIn('Hint:', hint['announcement'])
+        self.assertEqual(len(opp_instances), instances_before + 1)
+        self.assertTrue(opp_instances[-1].quit_called)  # Separate hint instance closed cleanly
+        self.assertEqual(opp_eng.current_opts, opp_opts_before)  # Opponent options untouched!
+
+        # Draw offer declined when engine is clearly better (+200 cp)
+        draw_decl = arb.end_game(action='draw')
+        self.assertTrue(draw_decl['ok'] and not draw_decl['draw_accepted'] and not arb.game_over)
+        self.assertIn('decline', draw_decl['announcement'].lower())
+
+        # Desync recovery reads back confirmed moves & offers undo
+        desync = arb.get_status('desync')
+        self.assertTrue(desync['ok'])
+        self.assertIn('undo', desync['announcement'].lower())
+
+        # Opponent undo reverts a FULL round (2 half-moves) back to John's turn
+        u_round = arb.undo_move()
+        self.assertTrue(u_round['ok'] and u_round['undone'] == 2)
+        self.assertEqual(len(arb.board.move_stack), 0)
+        self.assertEqual(arb.board.turn, chess.WHITE)
+
+        # Undo after checkmate reopens the game in opponent mode
+        arb.board = chess.Board()
+        for uci in ('f2f3', 'e7e5', 'g2g4', 'd8h4'):
+            arb.board.push(chess.Move.from_uci(uci))
+            arb.plain_history.append(uci)
+            arb.san_history.append(uci)
+        arb.game_over = True
+        arb.result = '0-1'
+        arb.termination = 'checkmate'
+        u_mate = arb.undo_move()
+        self.assertTrue(u_mate['ok'] and u_mate['reopened'] and not arb.game_over)
+        self.assertEqual(len(arb.board.move_stack), 2)
+
+        # Clean stop shuts down Stockfish process
+        arb.end_game(action='stop')
+        self.assertTrue(opp_eng.quit_called)
+
+        # 3. Engine crash mid-game restarts ONCE automatically; missing binary fails plainly without hurting arbitrator!
+        crash_count = []
+
+        def crash_once_factory(_p: str):
+            first = len(crash_count) == 0
+            inst = _FakeStockfish(uci_min=1320, crash_once=first)
+            crash_count.append(inst)
+            return inst
+
+        arb_crash = ChessArbiterManager(
+            engine=StockfishOpponentEngine(binary_path=_sys.executable, engine_factory=crash_once_factory)
+        )
+        arb_crash.start_opponent_game()
+        recovered = arb_crash.make_move('e4')
+        self.assertTrue(recovered['ok'] and recovered['pending_engine_confirmation'])
+        self.assertEqual(len(crash_count), 2)  # Crashed once, restarted once cleanly!
+        arb_crash.close_engine()
+
+        arb_missing = ChessArbiterManager(
+            engine=StockfishOpponentEngine(
+                binary_path='/nonexistent/path/stockfish-missing',
+                engine_factory=lambda _p: (_ for _ in ()).throw(FileNotFoundError('missing')),
+            )
+        )
+        # Force find_stockfish_binary miss by pointing factory to fail even if host has stockfish
+        fail_opp = arb_missing.start_opponent_game()
+        self.assertFalse(fail_opp['ok'])
+        self.assertTrue(fail_opp['engine_unavailable'])
+        self.assertIn('Arbitrator mode still works', fail_opp['announcement'])
+        # Arbitrator mode MUST still work cleanly!
+        arb_ok = arb_missing.start_game('John', 'Shinu')
+        self.assertTrue(arb_ok['ok'] and arb_missing.make_move('e4')['accepted'])
+
+        # 4. Wake-phrase collision guard & Malayalam side-talk during opponent mode
+        for opp_phrase in (
+            'play chess against me',
+            'play me at 1600',
+            'play stronger',
+            'play weaker',
+            'done',
+            'played',
+            'repeat',
+            'board is wrong',
+            'that piece is not there',
+            'give me a hint',
+            'I offer a draw',
+            'blunder review',
+            'undo once',
+        ):
+            self.assertEqual(
+                match_wake_phrase(opp_phrase, DEFAULT_VAD_WAKE_PHRASES),
+                '',
+                f'Opponent phrase collided with wake word: {opp_phrase}',
+            )
+
+        arb_side = ChessArbiterManager(
+            engine=StockfishOpponentEngine(binary_path=_sys.executable, engine_factory=opp_factory)
+        )
+        arb_side.start_opponent_game()
+        fen_start = arb_side.board.fen()
+        side_res = arb_side.make_move('ente chaya evideya')
+        self.assertFalse(side_res['accepted'])
+        self.assertEqual(arb_side.board.fen(), fen_start)
+        arb_side.close_engine()
+
+        # Dictation helper always includes explicit from-square and to-square
+        dict_text = describe_move_dictation(chess.Board(), chess.Move.from_uci('g1f3'))
+        self.assertEqual(dict_text, 'knight from g1 to f3')
+
+        self.assertIn('Chess Opponent Mode', SYSTEM_INSTRUCTION)
+        self.assertIn('DICTATE-THEN-WAIT PROTOCOL', SYSTEM_INSTRUCTION)
 
 
 if __name__ == '__main__':

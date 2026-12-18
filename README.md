@@ -44,6 +44,7 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 | `set_timer` / `list_timers` / `cancel_timer` | Local countdown timers that ring on TrackMate's speaker (`BLOCKING`, persists across standby) |
 | `start_pte_drill` / `next_pte_item` / `retry_pte_item` / `evaluate_repeat_sentence` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence with deterministic dual-ear Moonshine/Gemini reconciliation + retry/go-back, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
 | `start_chess` / `make_chess_move` / `undo_chess_move` / `chess_status` / `end_chess` | Deterministic offline `python-chess` arbitrator for physical-board voice games (`BLOCKING`, validates legality/endings, logs PGN on game end) |
+| `start_chess_opponent` / `confirm_chess_move` / `adjust_chess_rating` / `chess_hint` / `chess_review` | Local offline Stockfish chess opponent (`BLOCKING`, configurable Elo, dictate-then-wait physical board sync, separate full-strength hint & post-game blunder review) |
 | `end_conversation` | Cleanly closes the live session after saying goodbye |
 
 ---
@@ -76,6 +77,24 @@ Play chess on a physical board while TrackMate tracks the position deterministic
   - **Session-scoped only** — game state lives in memory in the running voice service (surviving transient Gemini Live `GoAway` / `1011` reconnects via automatic resumption + deterministic re-seed until explicitly stopped or goodbye) and does **not** persist across a service restart.
   - **No chess clock in v1** — timing is out of scope for v1 and noted as a possible v2 addition.
   - **Side-talk & English lock**: casual conversation and Malayalam side-talk between moves are ignored; all replies remain strictly English-only.
+
+### Chess Opponent Mode (Local Offline Stockfish)
+
+Play solo against TrackMate on your physical board while Arbitrator mode (John vs Shinu) stays completely separate and unchanged:
+
+- **Engine**: Local Debian `stockfish` (`15.1-4`, `/usr/games/stockfish`, ~45 MB installed, never committed to Git), started lazily on the first opponent game with `Threads=1` and `Hash=32 MB` (~147 MB RSS, `0%` idle CPU) and shut down cleanly on game end or service stop. If Stockfish is missing or fails to start, Opponent mode says so plainly and Arbitrator mode continues working unaffected.
+- **Start & rating dial**: say **"Play chess against me"** (defaults to you as White, TrackMate as Black at `TRACKMATE_CHESS_ELO=1400`) or override by voice (*"Play me at 1600"*, *"I'll play Black"*). Adjust mid-game with **"Play stronger"** / **"Play weaker"** (±100 Elo).
+  - **Rating emulation**: At or above Stockfish's calibrated `UCI_Elo` floor (`1320` on Stockfish 16+, `1350` on Debian Bookworm's Stockfish 15.1), TrackMate uses `UCI_LimitStrength=true` + `UCI_Elo`. **Below that floor (approximate below 1320/1350)**, TrackMate never sets a sub-floor `UCI_Elo` — it uses `Skill Level` + depth cap + a human-like MultiPV blunder mix. Treat the rating number as a dial to tune by feel rather than an exact FIDE/Lichess rating.
+- **Dictate-then-wait board sync**: After your move, TrackMate dictates his move unambiguously with from- and to-squares (*"My move: knight from g8 to f6. Say done when played."*) and **waits**. Say **"Done"** (*"played"* / *"okay"*) once moved on the physical board, or **"Repeat"** to hear it again. TrackMate refuses to apply your next move until you confirm his move.
+- **Undo, desync, hints, draws & post-game review**:
+  - **"Undo"** reverts a full round (TrackMate's move + yours) back to your turn; say **"Undo once"** for a single half-move.
+  - **"Board is wrong"** / **"That piece isn't there"** reads back recent confirmed moves and offers undo.
+  - **"Give me a hint"** runs a **separate** short-lived full-strength Stockfish instance (so opponent strength is never contaminated) and gives one labelled hint + short reason. No unsolicited hints or eval commentary during play.
+  - **"I offer a draw"** lets Stockfish evaluate and accept or decline; after checkmate/resign/draw, say yes when offered a **short blunder review** (top 2–3 turning points) and the clean PGN logs to `journalctl`.
+
+### Roadmap Note — Future Camera Board Vision (Not Built Yet)
+
+Once the camera tilt mount is installed, board vision should use **change detection rather than piece classification**: a known starting position plus `python-chess` legal moves tightly constrain what a changed-squares diff can mean, so TrackMate can propose the detected move and wait for voice confirmation before applying it. Prerequisites to verify then: desk-side top-down-ish angle, board filling the frame, high-contrast pieces, and fixed lighting.
 
 ---
 

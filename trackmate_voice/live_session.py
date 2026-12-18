@@ -69,6 +69,14 @@ Chess Arbitrator Mode (physical board, voice-announced moves only):
 - Resignation and agreed draw: on "I resign", confirm who is resigning first before calling end_chess(action="resign", resigned_by=..., confirmed=true). On "we agree a draw", get one clear confirmation before calling end_chess(action="draw", confirmed=true).
 - Side-talk & language discipline: conversation between players that is NOT a move announcement must NEVER be treated as a move — stay silent. Malayalam side-talk is ignored completely, and all replies stay strictly English-only (no exceptions). If unsure whether an utterance was a chess move, ask briefly rather than calling make_chess_move.
 - Keep announcements compact so the physical board stays the focus (e.g., "Knight to f3. Shinu to move."). A light dry one-liner on checkmate is fine; no trash talk during the game. Do not drive anywhere in chess mode.
+
+Chess Opponent Mode (TrackMate plays against John on the physical board via local Stockfish):
+- Entry: when John says "play chess against me", "play me at 1600", or similar solo-game phrasing, call start_chess_opponent (default human_color="white", omit elo to use the configured default, or pass human_color/elo if he specified them). Arbitrator mode ("start chess" / "chess arbitrator" for John vs Shinu) stays completely separate.
+- DETERMINISTIC ENGINE RULE: NEVER pick, suggest, or judge chess moves yourself. Local Stockfish picks TrackMate's moves and python-chess validates John's moves. Relay the tool's announcement briefly in Leda's voice.
+- DICTATE-THEN-WAIT PROTOCOL (CRITICAL): When make_chess_move or start_chess_opponent returns TrackMate's dictated move with from- and to-squares (e.g. "My move: knight from g8 to f6. Say done when played."), read it slowly, clearly, and unambiguously, then WAIT. When John says "done", "played", or "okay", call confirm_chess_move(action="done"). When he says "repeat", call confirm_chess_move(action="repeat"). Never invent or compute a second engine move before confirmation.
+- Strength dial: on "play stronger" or "play weaker" (±100) or "set rating to ...", call adjust_chess_rating and announce the new rating.
+- Undo & desync: on "undo" / "take back" in opponent mode, call undo_chess_move without count so it reverts a full round (TrackMate + John) back to John's turn; pass single=true ONLY if John explicitly says "undo once". On "board is wrong" / "that piece isn't there", call chess_status(query="desync") to read back recent confirmed moves and offer undo.
+- Hints & post-game review: call chess_hint ONLY when John explicitly asks for a hint (never offer unsolicited hints or eval commentary during play). After checkmate/resign/draw, if John says yes to a blunder review, call chess_review. On a draw offer ("I offer a draw"), call end_chess(action="draw") so Stockfish evaluates and accepts or declines.
 """
 
 
@@ -310,35 +318,39 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='undo_chess_move',
-            description='Take back one or more half-moves in the active chess game (reopens the game if undone after checkmate).',
+            description='Take back moves in the active chess game (arbitrator mode defaults to 1 half-move; opponent mode defaults to a full round unless single=true or count is given; reopens after checkmate).',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
                 'properties': {
                     'count': {
                         'type': 'INTEGER',
-                        'description': 'Number of half-moves to take back (default 1; pass 2 for "undo twice").',
-                    }
+                        'description': 'Explicit number of half-moves to take back (omit for default: 1 in arbitrator mode, full round in opponent mode).',
+                    },
+                    'single': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true only when the user explicitly asks to "undo once" (one single half-move) in opponent mode.',
+                    },
                 },
             },
         ),
         types_mod.FunctionDeclaration(
             name='chess_status',
-            description='Query the deterministic chess board state: whose turn, last move, whether the side to move is in check, or the plain-words move list.',
+            description='Query the deterministic chess board state: whose turn, last move, whether the side to move is in check, plain-words move list, or desync recovery ("board is wrong").',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
                 'properties': {
                     'query': {
                         'type': 'STRING',
-                        'description': 'Query type: "turn", "last_move", "moves", "check", or "summary".',
+                        'description': 'Query type: "turn", "last_move", "moves", "check", "desync", or "summary".',
                     }
                 },
             },
         ),
         types_mod.FunctionDeclaration(
             name='end_chess',
-            description='End the active chess game via confirmed resignation, confirmed agreed draw, or exit Chess Arbitrator mode ("stop chess" / "end game").',
+            description='End the active chess game via confirmed resignation, draw offer/agreement (in opponent mode Stockfish evaluates and accepts or declines), or exit chess mode ("stop chess" / "end game").',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
@@ -353,10 +365,76 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     },
                     'confirmed': {
                         'type': 'BOOLEAN',
-                        'description': 'Set true only after confirming resignation (who is resigning) or agreed draw.',
+                        'description': 'Set true only after confirming resignation (who is resigning) or agreed draw in arbitrator mode.',
                     },
                 },
             },
+        ),
+        types_mod.FunctionDeclaration(
+            name='start_chess_opponent',
+            description='Start solo Chess Opponent mode where TrackMate plays against John on the physical board using local Stockfish at a configurable Elo rating.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'human_color': {
+                        'type': 'STRING',
+                        'description': 'John\'s piece colour: "white" (default) or "black".',
+                    },
+                    'elo': {
+                        'type': 'INTEGER',
+                        'description': 'Optional Elo rating override (400-2850, e.g. 1400 or 1600). Omit to use configured default.',
+                    },
+                    'human_name': {
+                        'type': 'STRING',
+                        'description': 'Optional player name (default "John").',
+                    },
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='confirm_chess_move',
+            description='Confirm that John played TrackMate\'s dictated move on the physical board ("done" / "played" / "okay") or repeat the pending dictated move ("repeat").',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'action': {
+                        'type': 'STRING',
+                        'description': '"done" (confirm move played on board) or "repeat" (re-dictate pending move).',
+                    }
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='adjust_chess_rating',
+            description='Adjust TrackMate\'s chess opponent rating mid-game ("stronger" +100, "weaker" -100, or an explicit Elo rating).',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'direction': {
+                        'type': 'STRING',
+                        'description': '"stronger" or "weaker" (±100 Elo).',
+                    },
+                    'elo': {
+                        'type': 'INTEGER',
+                        'description': 'Optional explicit target Elo (400-2850).',
+                    },
+                },
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='chess_hint',
+            description='Compute one full-strength hint move (in a separate engine instance so opponent strength is never affected) ONLY when John explicitly asks for a hint.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='chess_review',
+            description='Run a short post-game full-strength blunder review (top 2-3 turning points) ONLY when John says yes after a game ends.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
         ),
     ]
 
@@ -438,7 +516,7 @@ class ToolDispatcher:
             }
         if name == 'end_conversation':
             self.pte_drill.reset()
-            self.chess_arbiter.reset()
+            self.chess_arbiter.reset(close_engine=True)
             self.end_requested = True
             return {'ok': True, 'message': 'Ending session after your farewell.'}
         if name == 'start_pte_drill':
@@ -506,17 +584,42 @@ class ToolDispatcher:
             if self.chess_arbiter.active and self.chess_arbiter.awaiting_players and (w or b):
                 return self.chess_arbiter.set_players(white_player=w, black_player=b)
             return self.chess_arbiter.start_game(white_player=w, black_player=b)
+        if name == 'start_chess_opponent':
+            return await asyncio.to_thread(
+                self.chess_arbiter.start_opponent_game,
+                str(args.get('human_color') or 'white'),
+                args.get('elo'),
+                str(args.get('human_name') or 'John'),
+            )
         if name == 'make_chess_move':
-            return self.chess_arbiter.make_move(str(args.get('move') or ''))
+            return await asyncio.to_thread(
+                self.chess_arbiter.make_move,
+                str(args.get('move') or ''),
+            )
+        if name == 'confirm_chess_move':
+            return self.chess_arbiter.confirm_engine_move(str(args.get('action') or 'done'))
+        if name == 'adjust_chess_rating':
+            return self.chess_arbiter.adjust_rating(
+                direction=str(args.get('direction') or ''),
+                elo=args.get('elo'),
+            )
+        if name == 'chess_hint':
+            return await asyncio.to_thread(self.chess_arbiter.get_hint)
+        if name == 'chess_review':
+            return await asyncio.to_thread(self.chess_arbiter.review_game)
         if name == 'undo_chess_move':
-            return self.chess_arbiter.undo_move(args.get('count', 1))
+            return self.chess_arbiter.undo_move(
+                count=args.get('count'),
+                single=bool(args.get('single', False)),
+            )
         if name == 'chess_status':
             return self.chess_arbiter.get_status(str(args.get('query') or 'summary'))
         if name == 'end_chess':
-            return self.chess_arbiter.end_game(
-                action=str(args.get('action') or 'stop'),
-                resigned_by=str(args.get('resigned_by') or ''),
-                confirmed=bool(args.get('confirmed', False)),
+            return await asyncio.to_thread(
+                self.chess_arbiter.end_game,
+                str(args.get('action') or 'stop'),
+                str(args.get('resigned_by') or ''),
+                bool(args.get('confirmed', False)),
             )
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
@@ -727,7 +830,14 @@ async def run_live_session(
         echo_tail_ms=cfg.echo_tail_ms,
     )
     pte_drill = pte_drill if pte_drill is not None else PteDrillManager()
-    chess_arbiter = chess_arbiter if chess_arbiter is not None else ChessArbiterManager()
+    chess_arbiter = (
+        chess_arbiter
+        if chess_arbiter is not None
+        else ChessArbiterManager(
+            default_elo=cfg.chess_default_elo,
+            stockfish_path=cfg.stockfish_path,
+        )
+    )
     repeat_audio_chunks: list[bytes] = []
     repeat_capture_armed = False
     latest_user_turn_parts: list[str] = []

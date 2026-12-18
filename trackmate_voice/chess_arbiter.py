@@ -21,6 +21,14 @@ from typing import Any
 import chess
 import chess.pgn
 
+from .chess_engine import (
+    DEFAULT_ELO,
+    EngineUnavailableError,
+    StockfishOpponentEngine,
+    clamp_elo,
+    describe_move_dictation,
+)
+
 log = logging.getLogger('trackmate-voice.chess')
 
 PIECE_NAMES: dict[int, str] = {
@@ -291,13 +299,24 @@ def _explain_illegal_move(
 
 
 class ChessArbiterManager:
-    """Session-scoped deterministic chess arbitrator for physical-board voice play."""
+    """Session-scoped deterministic chess arbitrator & Stockfish opponent for physical-board play."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        default_elo: int = DEFAULT_ELO,
+        stockfish_path: str = '',
+        engine: StockfishOpponentEngine | None = None,
+    ) -> None:
         self.active: bool = False
+        self.mode: str = 'arbitrator'  # 'arbitrator' | 'opponent'
         self.awaiting_players: bool = False
         self.white_player: str = 'White'
         self.black_player: str = 'Black'
+        self.human_color: chess.Color = chess.WHITE
+        self.engine_color: chess.Color = chess.BLACK
+        self.default_elo: int = clamp_elo(default_elo)
+        self.elo: int = self.default_elo
         self.board: chess.Board = chess.Board()
         self.plain_history: list[str] = []
         self.san_history: list[str] = []
@@ -307,6 +326,11 @@ class ChessArbiterManager:
         self.pgn_logged: bool = False
         self.pending_disambiguation: list[chess.Move] = []
         self.pending_promotion: tuple[int, int] | None = None
+        self.pending_engine_move: dict[str, Any] | None = None
+        self._last_game_moves: list[chess.Move] = []
+        self.engine: StockfishOpponentEngine = engine or StockfishOpponentEngine(
+            binary_path=stockfish_path
+        )
 
     def _side_name(self, color: chess.Color) -> str:
         return self.white_player if color == chess.WHITE else self.black_player
@@ -314,12 +338,20 @@ class ChessArbiterManager:
     def _color_word(self, color: chess.Color) -> str:
         return 'White' if color == chess.WHITE else 'Black'
 
-    def reset(self) -> None:
+    def close_engine(self) -> None:
+        """Cleanly terminate the lazy Stockfish process if running."""
+        self.engine.close()
+
+    def reset(self, *, close_engine: bool = False) -> None:
         """Clear all session state cleanly so nothing leaks into normal conversation."""
         self.active = False
+        self.mode = 'arbitrator'
         self.awaiting_players = False
         self.white_player = 'White'
         self.black_player = 'Black'
+        self.human_color = chess.WHITE
+        self.engine_color = chess.BLACK
+        self.elo = self.default_elo
         self.board = chess.Board()
         self.plain_history.clear()
         self.san_history.clear()
@@ -329,11 +361,47 @@ class ChessArbiterManager:
         self.pgn_logged = False
         self.pending_disambiguation.clear()
         self.pending_promotion = None
+        self.pending_engine_move = None
+        self._last_game_moves.clear()
+        if close_engine:
+            self.close_engine()
 
     def resume_summary(self) -> dict[str, Any] | None:
         """Return compact deterministic state for re-seeding after a cloud WebSocket drop."""
         if not self.active or self.game_over:
             return None
+        if self.mode == 'opponent':
+            if self.pending_engine_move is not None:
+                dictation = self.pending_engine_move['dictation']
+                return {
+                    'active': True,
+                    'announcement': f'Back — my move is still {dictation}. Say done when played.',
+                    'context': (
+                        f'Chess Opponent mode is ALREADY ACTIVE in local memory (you are playing at Elo {self.elo}): '
+                        f'White={self.white_player}, Black={self.black_player}, '
+                        f'half_moves={len(self.board.move_stack)}, FEN="{self.board.fen()}". '
+                        f'TrackMate has a PENDING dictated move waiting for confirmation: "{dictation}". '
+                        'Wait for "done" (confirm_chess_move) or "repeat" before accepting a new move.'
+                    ),
+                    'player_to_move': self._side_name(self.human_color),
+                    'half_moves_played': len(self.board.move_stack),
+                }
+            in_check = self.board.is_check()
+            last_move = self.plain_history[-1] if self.plain_history else 'none'
+            ann = 'Back — your move, in check.' if in_check else 'Back — your move.'
+            return {
+                'active': True,
+                'announcement': ann,
+                'context': (
+                    f'Chess Opponent mode is ALREADY ACTIVE in local memory (TrackMate Elo={self.elo}): '
+                    f'White={self.white_player}, Black={self.black_player}, '
+                    f'half_moves={len(self.board.move_stack)}, last_move="{last_move}", '
+                    f'in_check={in_check}, FEN="{self.board.fen()}". '
+                    'It is the human player\'s turn. Continue calling the chess tools normally.'
+                ),
+                'player_to_move': self._side_name(self.human_color),
+                'half_moves_played': len(self.board.move_stack),
+            }
         if self.awaiting_players:
             return {
                 'active': True,
@@ -390,6 +458,350 @@ class ChessArbiterManager:
             self.pgn_logged = True
             log.info('[CHESS] Game PGN:\n%s', pgn)
         return pgn
+
+    def start_opponent_game(
+        self,
+        human_color: str = 'white',
+        elo: int | None = None,
+        human_name: str = 'John',
+    ) -> dict[str, Any]:
+        """Enter solo opponent mode against local Stockfish (defaults: John=White, Elo from config)."""
+        try:
+            meta = self.engine.ensure_available()
+        except EngineUnavailableError as exc:
+            log.warning('[CHESS] Opponent mode unavailable: %s', exc)
+            return {
+                'ok': False,
+                'active': self.active,
+                'engine_unavailable': True,
+                'announcement': (
+                    'Stockfish is unavailable right now, so I cannot play as an opponent. '
+                    'Arbitrator mode still works normally.'
+                ),
+                'error': str(exc),
+            }
+
+        self.reset(close_engine=False)
+        self.active = True
+        self.mode = 'opponent'
+        col_raw = (human_color or 'white').strip().lower()
+        if col_raw in ('black', 'b'):
+            self.human_color = chess.BLACK
+            self.engine_color = chess.WHITE
+            self.white_player = 'TrackMate'
+            self.black_player = (human_name or 'John').strip().title()
+        else:
+            self.human_color = chess.WHITE
+            self.engine_color = chess.BLACK
+            self.white_player = (human_name or 'John').strip().title()
+            self.black_player = 'TrackMate'
+
+        try:
+            chosen_elo = clamp_elo(int(elo)) if elo is not None and str(elo).strip() != '' else self.default_elo
+        except (TypeError, ValueError):
+            chosen_elo = self.default_elo
+        self.elo = chosen_elo
+
+        approx = self.elo < self.engine.uci_elo_floor
+        approx_note = f' (approximate below {self.engine.uci_elo_floor})' if approx else ''
+        dial_note = 'Treat the rating as a dial we can tune stronger or weaker anytime.'
+
+        log.info(
+            '[CHESS] Opponent game started: White=%s Black=%s Elo=%d (approx=%s, engine=%s)',
+            self.white_player,
+            self.black_player,
+            self.elo,
+            approx,
+            meta.get('name', 'Stockfish'),
+        )
+
+        if self.human_color == chess.WHITE:
+            ann = f'You are White, I am Black at {self.elo}{approx_note}. {dial_note} Your move.'
+            return {
+                'ok': True,
+                'active': True,
+                'mode': 'opponent',
+                'human_color': 'white',
+                'engine_color': 'black',
+                'white_player': self.white_player,
+                'black_player': self.black_player,
+                'elo': self.elo,
+                'approximate': approx,
+                'pending_engine_confirmation': False,
+                'announcement': ann,
+            }
+
+        # Human is Black -> TrackMate (White) dictates opening move and WAITS for "Done"
+        intro = f'You are Black, I am White at {self.elo}{approx_note}. {dial_note}'
+        reply = self._compute_pending_engine_move(prefix=intro)
+        reply.update(
+            {
+                'active': True,
+                'mode': 'opponent',
+                'human_color': 'black',
+                'engine_color': 'white',
+                'white_player': self.white_player,
+                'black_player': self.black_player,
+                'elo': self.elo,
+                'approximate': approx,
+            }
+        )
+        return reply
+
+    def _compute_pending_engine_move(self, prefix: str = '') -> dict[str, Any]:
+        """Compute Stockfish's reply and hold it pending until John confirms 'Done' on the board."""
+        if self.pending_engine_move is not None:
+            p = self.pending_engine_move
+            return {
+                'ok': True,
+                'accepted': True,
+                'pending_engine_confirmation': True,
+                'engine_move_uci': p['uci'],
+                'engine_move_san': p['san'],
+                'engine_move_dictation': p['dictation'],
+                'announcement': f'My move: {p["dictation"]}. Say done when played.',
+            }
+        try:
+            eng_move, meta = self.engine.choose_move(self.board, elo=self.elo)
+        except EngineUnavailableError as exc:
+            log.error('[CHESS] Stockfish failed mid-game: %s', exc)
+            return {
+                'ok': False,
+                'accepted': True,
+                'engine_unavailable': True,
+                'error': str(exc),
+                'announcement': (
+                    f'{prefix}. ' if prefix else ''
+                ) + 'Stockfish stopped responding, so I cannot make a reply right now. Arbitrator mode still works.',
+            }
+
+        dictation = describe_move_dictation(self.board, eng_move)
+        san = self.board.san(eng_move)
+        plain = describe_move_plain(self.board, eng_move)
+        self.pending_engine_move = {
+            'move': eng_move,
+            'uci': eng_move.uci(),
+            'san': san,
+            'plain': plain,
+            'dictation': dictation,
+            'meta': meta,
+        }
+        head = f'{prefix}. ' if prefix else ''
+        ann = f'{head}My move: {dictation}. Say done when played.'
+        log.info(
+            '[CHESS] Engine pending move: %s (%s) — awaiting "done" confirmation',
+            san,
+            eng_move.uci(),
+        )
+        return {
+            'ok': True,
+            'accepted': True,
+            'pending_engine_confirmation': True,
+            'engine_move_uci': eng_move.uci(),
+            'engine_move_san': san,
+            'engine_move_plain': plain,
+            'engine_move_dictation': dictation,
+            'engine_meta': meta,
+            'announcement': ann,
+        }
+
+    def confirm_engine_move(self, action: str = 'done') -> dict[str, Any]:
+        """Handle 'Done'/'Played'/'Okay' or 'Repeat' for TrackMate's pending dictated move."""
+        if not self.active or self.mode != 'opponent':
+            return {
+                'ok': False,
+                'announcement': 'No opponent chess game is active right now.',
+            }
+        if self.pending_engine_move is None:
+            return {
+                'ok': False,
+                'pending_engine_confirmation': False,
+                'announcement': 'No move is waiting for confirmation. Your move.',
+            }
+
+        act = (action or 'done').strip().lower()
+        p = self.pending_engine_move
+        if 'repeat' in act or 'again' in act:
+            return {
+                'ok': True,
+                'pending_engine_confirmation': True,
+                'engine_move_uci': p['uci'],
+                'engine_move_san': p['san'],
+                'engine_move_dictation': p['dictation'],
+                'announcement': f'My move: {p["dictation"]}. Say done when played.',
+            }
+
+        # Confirm: commit the dictated move onto the authoritative board!
+        move = p['move']
+        if move not in self.board.legal_moves:
+            self.pending_engine_move = None
+            return {
+                'ok': False,
+                'announcement': 'That pending move is no longer legal. Say undo or check the board.',
+            }
+        self.pending_engine_move = None
+        self.board.push(move)
+        self.plain_history.append(p['plain'])
+        self.san_history.append(p['san'])
+        log.info(
+            '[CHESS] Confirmed engine move #%d: %s (%s) -> human to move',
+            len(self.board.move_stack),
+            p['san'],
+            p['uci'],
+        )
+
+        if self.board.is_checkmate():
+            self.game_over = True
+            self.result = '1-0' if self.engine_color == chess.WHITE else '0-1'
+            self.termination = 'checkmate'
+            self._last_game_moves = list(self.board.move_stack)
+            pgn = self._log_pgn_once()
+            return {
+                'ok': True,
+                'confirmed': True,
+                'checkmate': True,
+                'game_over': True,
+                'result': self.result,
+                'winner': 'TrackMate',
+                'pgn': pgn,
+                'announcement': 'Checkmate. TrackMate wins. Would you like a short blunder review?',
+            }
+
+        draw_reason, draw_ann = self._check_board_draw(p['plain'])
+        if draw_reason:
+            self.game_over = True
+            self.result = '1/2-1/2'
+            self.termination = draw_reason
+            self._last_game_moves = list(self.board.move_stack)
+            pgn = self._log_pgn_once()
+            return {
+                'ok': True,
+                'confirmed': True,
+                'draw': True,
+                'game_over': True,
+                'result': self.result,
+                'termination': draw_reason,
+                'pgn': pgn,
+                'announcement': f'{draw_ann} Would you like a short blunder review?',
+            }
+
+        in_check = self.board.is_check()
+        ann = 'Confirmed. You are in check. Your move.' if in_check else 'Confirmed. Your move.'
+        return {
+            'ok': True,
+            'confirmed': True,
+            'pending_engine_confirmation': False,
+            'in_check': in_check,
+            'game_over': False,
+            'side_to_move': self._color_word(self.board.turn).lower(),
+            'player_to_move': self._side_name(self.board.turn),
+            'announcement': ann,
+        }
+
+    def adjust_rating(self, direction: str = '', elo: int | None = None) -> dict[str, Any]:
+        """Adjust opponent strength mid-game ('stronger' +100, 'weaker' -100, or explicit Elo)."""
+        if not self.active or self.mode != 'opponent':
+            return {
+                'ok': False,
+                'announcement': 'Strength adjustment is only available while playing against TrackMate.',
+            }
+        d = (direction or '').strip().lower()
+        if elo is not None and str(elo).strip() != '':
+            try:
+                new_elo = clamp_elo(int(elo))
+            except (TypeError, ValueError):
+                return {'ok': False, 'announcement': 'Please give a numeric rating between 400 and 2850.'}
+        elif any(w in d for w in ('strong', 'hard', 'up', 'high', 'plus', 'increase')):
+            new_elo = clamp_elo(self.elo + 100)
+        elif any(w in d for w in ('weak', 'eas', 'down', 'low', 'minus', 'decrease')):
+            new_elo = clamp_elo(self.elo - 100)
+        else:
+            return {
+                'ok': False,
+                'elo': self.elo,
+                'announcement': f'Currently set to {self.elo}. Say stronger, weaker, or a specific rating.',
+            }
+
+        old_elo = self.elo
+        self.elo = new_elo
+        approx = self.elo < self.engine.uci_elo_floor
+        approx_note = f' (approximate below {self.engine.uci_elo_floor})' if approx else ''
+        log.info('[CHESS] Opponent rating changed: %d -> %d (approx=%s)', old_elo, new_elo, approx)
+        return {
+            'ok': True,
+            'old_elo': old_elo,
+            'elo': new_elo,
+            'approximate': approx,
+            'announcement': f'Strength adjusted to {new_elo}{approx_note}. Treat it as a dial we can tune anytime.',
+        }
+
+    def get_hint(self) -> dict[str, Any]:
+        """Return a full-strength hint from a separate engine instance without altering opponent options."""
+        if not self.active:
+            return {'ok': False, 'announcement': 'No chess game is active right now.'}
+        if self.game_over:
+            return {'ok': False, 'announcement': 'The game is already over.'}
+        if self.mode == 'opponent' and self.pending_engine_move is not None:
+            return {
+                'ok': False,
+                'pending_engine_confirmation': True,
+                'announcement': (
+                    f'First confirm my move — {self.pending_engine_move["dictation"]}. '
+                    'Say done, then ask for a hint.'
+                ),
+            }
+        try:
+            return self.engine.get_hint(self.board)
+        except EngineUnavailableError as exc:
+            return {
+                'ok': False,
+                'engine_unavailable': True,
+                'error': str(exc),
+                'announcement': 'Stockfish is unavailable right now, so I cannot compute a hint.',
+            }
+
+    def review_game(self) -> dict[str, Any]:
+        """Run an optional full-strength post-game blunder review (top 2-3 turning points)."""
+        moves = list(self._last_game_moves) if self._last_game_moves else list(self.board.move_stack)
+        if not moves:
+            return {'ok': False, 'announcement': 'There are no moves to review yet.'}
+        try:
+            points = self.engine.analyze_blunders(
+                moves,
+                white_player=self.white_player,
+                black_player=self.black_player,
+                max_points=3,
+            )
+        except EngineUnavailableError as exc:
+            return {
+                'ok': False,
+                'engine_unavailable': True,
+                'error': str(exc),
+                'announcement': 'Stockfish is unavailable right now, so I cannot run a blunder review.',
+            }
+        if not points:
+            return {
+                'ok': True,
+                'turning_points': [],
+                'announcement': 'Clean game — no major blunders stood out.',
+            }
+        summary = ' '.join(p['summary'] for p in points)
+        return {
+            'ok': True,
+            'turning_points': points,
+            'announcement': f'Here are the key turning points: {summary}',
+        }
+
+    def _check_board_draw(self, plain: str) -> tuple[str, str]:
+        if self.board.is_stalemate():
+            return 'stalemate', f'{plain}. Stalemate. The game is a draw.'
+        if self.board.is_insufficient_material():
+            return 'insufficient_material', f'{plain}. Draw by insufficient material.'
+        if self.board.is_repetition(3):
+            return 'threefold_repetition', f'{plain}. Draw by threefold repetition.'
+        if self.board.is_fifty_moves():
+            return 'fifty_move_rule', f'{plain}. Draw by the fifty-move rule.'
+        return '', ''
 
     def start_game(self, white_player: str = '', black_player: str = '') -> dict[str, Any]:
         """Enter chess arbitrator mode. Asks player names if unspecified."""
@@ -481,8 +893,11 @@ class ChessArbiterManager:
             self.game_over = True
             self.result = '1-0' if mover_color == chess.WHITE else '0-1'
             self.termination = 'checkmate'
+            self._last_game_moves = list(self.board.move_stack)
             pgn = self._log_pgn_once()
             ann = f'{plain}. Checkmate. {mover_name} wins.'
+            if self.mode == 'opponent':
+                ann += ' Would you like a short blunder review?'
             return {
                 'ok': True,
                 'accepted': True,
@@ -499,27 +914,15 @@ class ChessArbiterManager:
                 'announcement': ann,
             }
 
-        draw_reason = ''
-        if self.board.is_stalemate():
-            draw_reason = 'stalemate'
-            draw_ann = f'{plain}. Stalemate. The game is a draw.'
-        elif self.board.is_insufficient_material():
-            draw_reason = 'insufficient_material'
-            draw_ann = f'{plain}. Draw by insufficient material.'
-        elif self.board.is_repetition(3):
-            draw_reason = 'threefold_repetition'
-            draw_ann = f'{plain}. Draw by threefold repetition.'
-        elif self.board.is_fifty_moves():
-            draw_reason = 'fifty_move_rule'
-            draw_ann = f'{plain}. Draw by the fifty-move rule.'
-        else:
-            draw_ann = ''
-
+        draw_reason, draw_ann = self._check_board_draw(plain)
         if draw_reason:
             self.game_over = True
             self.result = '1/2-1/2'
             self.termination = draw_reason
+            self._last_game_moves = list(self.board.move_stack)
             pgn = self._log_pgn_once()
+            if self.mode == 'opponent':
+                draw_ann += ' Would you like a short blunder review?'
             return {
                 'ok': True,
                 'accepted': True,
@@ -536,8 +939,25 @@ class ChessArbiterManager:
                 'announcement': draw_ann,
             }
 
-        ann = f'{plain}. {next_player} to move.'
         log.info('[CHESS] Move #%d: %s (%s) -> next=%s', len(self.board.move_stack), san, move.uci(), next_player)
+
+        # In opponent mode, compute Stockfish's reply and wait for John to confirm "Done" on the physical board.
+        if self.mode == 'opponent' and self.board.turn == self.engine_color:
+            reply = self._compute_pending_engine_move(prefix=plain)
+            reply.update(
+                {
+                    'move_uci': move.uci(),
+                    'move_san': san,
+                    'move_plain': plain,
+                    'in_check': in_check,
+                    'checkmate': False,
+                    'draw': False,
+                    'game_over': False,
+                }
+            )
+            return reply
+
+        ann = f'{plain}. {next_player} to move.'
         return {
             'ok': True,
             'accepted': True,
@@ -671,6 +1091,25 @@ class ChessArbiterManager:
                 'ok': False,
                 'accepted': False,
                 'announcement': f'I did not catch the move. {self._side_name(self.board.turn)} to move.',
+            }
+
+        # Dictate-then-WAIT guard in opponent mode: never apply John's move while an engine move is unconfirmed!
+        if self.mode == 'opponent' and self.pending_engine_move is not None:
+            low_toks = set(_tokenize_spoken(raw))
+            if low_toks & {'done', 'played', 'okay', 'ok', 'moved', 'ready'}:
+                return self.confirm_engine_move('done')
+            if low_toks & {'repeat', 'again'}:
+                return self.confirm_engine_move('repeat')
+            p = self.pending_engine_move
+            return {
+                'ok': False,
+                'accepted': False,
+                'pending_engine_confirmation': True,
+                'engine_move_dictation': p['dictation'],
+                'announcement': (
+                    f'First please confirm you played my move: {p["dictation"]}. '
+                    'Say done when played, or repeat to hear it again.'
+                ),
             }
 
         if self.pending_promotion is not None:
@@ -912,25 +1351,42 @@ class ChessArbiterManager:
 
         return self._apply_move(legal[0])
 
-    def undo_move(self, count: int = 1) -> dict[str, Any]:
-        """Revert `count` half-moves (reopens game if undone after checkmate/draw/resign)."""
+    def undo_move(self, count: int | None = None, single: bool = False) -> dict[str, Any]:
+        """Revert half-moves (opponent mode defaults to a full round unless single=True / explicit count)."""
         if not self.active:
             return {
                 'ok': False,
                 'error': 'No active chess game.',
                 'announcement': 'There is no active chess game to undo.',
             }
-        try:
-            n = max(1, int(count))
-        except (TypeError, ValueError):
-            n = 1
 
         self.pending_disambiguation.clear()
         self.pending_promotion = None
 
+        cleared_pending = False
+        if self.mode == 'opponent' and self.pending_engine_move is not None:
+            self.pending_engine_move = None
+            cleared_pending = True
+
+        if self.mode == 'opponent' and count is None and not single:
+            if cleared_pending:
+                # Discarded pending engine move; pop John's move (1 half-move) to complete the round undo
+                n = 1
+            elif self.game_over and self.termination in ('resignation', 'agreed_draw'):
+                n = 1
+            elif self.board.turn == self.human_color and len(self.board.move_stack) >= 2:
+                # Standard opponent round undo: revert both TrackMate's move and John's move
+                n = 2
+            else:
+                n = 1
+        else:
+            try:
+                n = 1 if (single or count is None) else max(1, int(count))
+            except (TypeError, ValueError):
+                n = 1
+
         reopened = self.game_over
         if reopened and self.termination in ('resignation', 'agreed_draw') and n == 1:
-            # Undoing a resignation/agreed draw reopens without popping a move unless requested
             self.game_over = False
             self.result = None
             self.termination = None
@@ -947,6 +1403,15 @@ class ChessArbiterManager:
 
         available = len(self.board.move_stack)
         if available == 0:
+            if cleared_pending:
+                return {
+                    'ok': True,
+                    'undone': 1,
+                    'reopened': False,
+                    'game_over': False,
+                    'player_to_move': self._side_name(self.board.turn),
+                    'announcement': f'Cancelled my pending move. {self._side_name(self.board.turn)} to move.',
+                }
             return {
                 'ok': False,
                 'undone': 0,
@@ -968,17 +1433,24 @@ class ChessArbiterManager:
         self.pgn_logged = False
 
         nxt = self._side_name(self.board.turn)
-        if to_pop == 1:
+        if cleared_pending:
+            ann = f'Cancelled my pending move and took back {popped_plain[0]}.'
+        elif to_pop == 1:
             ann = f'Taken back {popped_plain[0]}.'
+        elif self.mode == 'opponent' and to_pop == 2:
+            ann = 'Taken back the last round.'
         else:
             ann = f'Taken back {to_pop} half-moves.'
         if reopened:
             ann += ' Game reopened.'
-        ann += f' {nxt} to move.'
-        log.info('[CHESS] Undid %d half-move(s) (reopened=%s) -> next=%s', to_pop, reopened, nxt)
+        if self.mode == 'opponent' and self.board.turn == self.human_color:
+            ann += ' Your move.'
+        else:
+            ann += f' {nxt} to move.'
+        log.info('[CHESS] Undid %d half-move(s) (reopened=%s, pending_cleared=%s) -> next=%s', to_pop, reopened, cleared_pending, nxt)
         return {
             'ok': True,
-            'undone': to_pop,
+            'undone': to_pop + (1 if cleared_pending else 0),
             'reopened': reopened,
             'game_over': False,
             'side_to_move': self._color_word(self.board.turn).lower(),
@@ -987,7 +1459,7 @@ class ChessArbiterManager:
         }
 
     def get_status(self, query: str = 'summary') -> dict[str, Any]:
-        """Answer mid-game queries: whose turn, last move, in check, or plain-words move list."""
+        """Answer mid-game queries: whose turn, last move, in check, move list, or desync recovery."""
         if not self.active:
             return {
                 'ok': False,
@@ -1004,8 +1476,23 @@ class ChessArbiterManager:
         truncated = total > MAX_SPOKEN_MOVE_LIST
 
         q = (query or 'summary').strip().lower()
-        if 'last' in q:
-            ann = f'Last move was {last_move}. {player} to move.' if last_move else f'No moves played yet. {player} to move.'
+        if any(w in q for w in ('desync', 'wrong', 'board', 'sync', 'piece')):
+            recent = self.plain_history[-6:]
+            recent_str = '; '.join(recent) if recent else 'no confirmed moves yet'
+            pending_note = (
+                f' My unconfirmed pending move is {self.pending_engine_move["dictation"]}.'
+                if self.pending_engine_move is not None
+                else ''
+            )
+            ann = (
+                f'Last confirmed moves: {recent_str}. {player} to move.{pending_note} '
+                'Say undo to step back to the last confirmed position.'
+            )
+        elif 'last' in q:
+            if self.mode == 'opponent' and self.pending_engine_move is not None:
+                ann = f'My pending move is {self.pending_engine_move["dictation"]}. Say done when played.'
+            else:
+                ann = f'Last move was {last_move}. {player} to move.' if last_move else f'No moves played yet. {player} to move.'
         elif 'check' in q:
             ann = f'Yes, {player} is in check.' if in_check else f'No, {player} is not in check.'
         elif 'move' in q or 'list' in q or 'read' in q or 'history' in q:
@@ -1015,26 +1502,34 @@ class ChessArbiterManager:
                 prefix = f'Showing the last {len(shown)} of {total} half-moves: ' if truncated else ''
                 ann = prefix + '; '.join(shown) + f'. {player} to move.'
         elif 'turn' in q or 'whose' in q:
-            ann = f'{player} ({self._color_word(self.board.turn)}) to move.' if player not in ('White', 'Black') else f'{player} to move.'
-            if in_check:
-                ann += ' Currently in check.'
+            if self.mode == 'opponent' and self.pending_engine_move is not None:
+                ann = f'Waiting for you to confirm my move: {self.pending_engine_move["dictation"]}.'
+            else:
+                ann = f'{player} ({self._color_word(self.board.turn)}) to move.' if player not in ('White', 'Black') else f'{player} to move.'
+                if in_check:
+                    ann += ' Currently in check.'
         else:
             ann = f'{player} to move'
             if in_check:
                 ann += ' (in check)'
             if last_move:
                 ann += f', last move was {last_move}'
+            if self.mode == 'opponent' and self.pending_engine_move is not None:
+                ann += f'; pending confirmation for {self.pending_engine_move["dictation"]}'
             ann += '.'
 
         return {
             'ok': True,
             'active': True,
+            'mode': self.mode,
+            'elo': self.elo if self.mode == 'opponent' else None,
             'white_player': self.white_player,
             'black_player': self.black_player,
             'side_to_move': side,
             'player_to_move': player,
             'in_check': in_check,
             'last_move_plain': last_move,
+            'pending_engine_confirmation': self.pending_engine_move is not None,
             'half_moves_played': total,
             'moves_plain': shown,
             'moves_truncated': truncated,
@@ -1050,7 +1545,7 @@ class ChessArbiterManager:
         resigned_by: str = '',
         confirmed: bool = False,
     ) -> dict[str, Any]:
-        """Handle resignation, agreed draw, or stopping chess arbitrator mode."""
+        """Handle resignation, agreed/offered draw, or stopping chess mode."""
         if not self.active:
             return {
                 'ok': True,
@@ -1067,6 +1562,8 @@ class ChessArbiterManager:
                 resigner_color = chess.WHITE
             elif who_raw in ('black', self.black_player.lower()):
                 resigner_color = chess.BLACK
+            elif self.mode == 'opponent' and who_raw in ('me', 'i', 'human', ''):
+                resigner_color = self.human_color
 
             if resigner_color is None or not confirmed:
                 return {
@@ -1080,11 +1577,15 @@ class ChessArbiterManager:
 
             resigner = self._side_name(resigner_color)
             winner = self._side_name(not resigner_color)
+            self.pending_engine_move = None
             self.game_over = True
             self.result = '0-1' if resigner_color == chess.WHITE else '1-0'
             self.termination = 'resignation'
+            self._last_game_moves = list(self.board.move_stack)
             pgn = self._log_pgn_once()
             ann = f'{resigner} resigns. {winner} wins.'
+            if self.mode == 'opponent':
+                ann += ' Would you like a short blunder review?'
             return {
                 'ok': True,
                 'active': True,
@@ -1097,6 +1598,37 @@ class ChessArbiterManager:
             }
 
         if 'draw' in act:
+            if self.mode == 'opponent':
+                try:
+                    verdict = self.engine.evaluate_draw_offer(self.board, self.engine_color)
+                except EngineUnavailableError:
+                    verdict = {'accept': True, 'eval_cp': 0}
+                if not verdict['accept']:
+                    return {
+                        'ok': True,
+                        'active': True,
+                        'draw_accepted': False,
+                        'game_over': False,
+                        'eval_cp': verdict['eval_cp'],
+                        'announcement': 'I decline the draw — I like my position here. Your move.',
+                    }
+                self.pending_engine_move = None
+                self.game_over = True
+                self.result = '1/2-1/2'
+                self.termination = 'agreed_draw'
+                self._last_game_moves = list(self.board.move_stack)
+                pgn = self._log_pgn_once()
+                return {
+                    'ok': True,
+                    'active': True,
+                    'draw_accepted': True,
+                    'game_over': True,
+                    'result': self.result,
+                    'termination': self.termination,
+                    'pgn': pgn,
+                    'announcement': 'I accept the draw. The game is a draw. Would you like a short blunder review?',
+                }
+
             if not confirmed:
                 return {
                     'ok': False,
@@ -1107,6 +1639,7 @@ class ChessArbiterManager:
             self.game_over = True
             self.result = '1/2-1/2'
             self.termination = 'agreed_draw'
+            self._last_game_moves = list(self.board.move_stack)
             pgn = self._log_pgn_once()
             return {
                 'ok': True,
@@ -1118,15 +1651,16 @@ class ChessArbiterManager:
                 'announcement': 'Agreed draw. The game is a draw.',
             }
 
-        # Stop / exit chess mode cleanly
+        # Stop / exit chess mode cleanly (also stops Stockfish if running)
         pgn = self._log_pgn_once() if self.board.move_stack else ''
         moves_played = len(self.board.move_stack)
-        self.reset()
-        log.info('[CHESS] Arbitrator stopped cleanly (moves_played=%d)', moves_played)
+        was_mode = self.mode
+        self.reset(close_engine=True)
+        log.info('[CHESS] %s stopped cleanly (moves_played=%d)', was_mode.title(), moves_played)
         return {
             'ok': True,
             'active': False,
             'moves_played': moves_played,
             'pgn': pgn,
-            'announcement': 'Chess arbitrator ended. Back to normal conversation.',
+            'announcement': 'Chess mode ended. Back to normal conversation.',
         }

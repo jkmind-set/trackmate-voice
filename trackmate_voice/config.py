@@ -72,6 +72,8 @@ class VoiceConfig:
     speaker_volume_pct: int = 80
     default_location: str = ''
     enable_google_search: bool = False
+    chess_default_elo: int = 1400
+    stockfish_path: str = ''
 
     @classmethod
     def from_env(cls) -> 'VoiceConfig':
@@ -138,4 +140,9 @@ class VoiceConfig:
             default_location=os.environ.get('TRACKMATE_DEFAULT_LOCATION', '').strip(),
             enable_google_search=os.environ.get('TRACKMATE_ENABLE_GOOGLE_SEARCH', '').lower()
             in ('1', 'true', 'yes'),
+            chess_default_elo=max(
+                400,
+                min(2850, int(os.environ.get('TRACKMATE_CHESS_ELO', '1400').strip() or '1400')),
+            ),
+            stockfish_path=os.environ.get('TRACKMATE_STOCKFISH_PATH', '').strip(),
         )
