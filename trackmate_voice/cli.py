@@ -20,10 +20,12 @@ from .audio import (
     rms_level,
 )
 from .bridge import TrackMateBridge
+from .chess_arbiter import ChessArbiterManager
 from .companion import ActiveTimer, TimerManager
 from .config import VoiceConfig
 from .kws_wake import KwsWakeDetector, wait_for_kws_wakeup
 from .live_session import run_live_session
+from .pte_drill import PteDrillManager
 from .vad_asr_wake import VadAsrWakeDetector, wait_for_vad_asr_wakeup
 from .wakeup import WonderEchoParser, wait_for_wakeup
 
@@ -134,12 +136,16 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
     timers = _make_timer_manager(cfg)
+    pte_drill = PteDrillManager()
+    chess_arbiter = ChessArbiterManager()
     await run_live_session(
         cfg,
         bridge,
         play_chimes=True,
         greeting_text=greeting,
         timer_manager=timers,
+        pte_drill=pte_drill,
+        chess_arbiter=chess_arbiter,
     )
 
 
@@ -208,6 +214,8 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
     timers = _make_timer_manager(cfg)
+    pte_drill = PteDrillManager()
+    chess_arbiter = ChessArbiterManager()
     detector = VadAsrWakeDetector(
         vad_model_path=cfg.vad_model_path,
         asr_model_dir=cfg.asr_model_dir,
@@ -229,6 +237,8 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
                 play_chimes=True,
                 timer_manager=timers,
                 local_transcriber=detector.transcribe_samples,
+                pte_drill=pte_drill,
+                chess_arbiter=chess_arbiter,
             )
         except KeyboardInterrupt:
             break
@@ -261,6 +271,8 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
     timers = _make_timer_manager(cfg)
+    pte_drill = PteDrillManager()
+    chess_arbiter = ChessArbiterManager()
     detector = KwsWakeDetector(
         model_dir=cfg.kws_model_dir,
         phrases=cfg.wake_words,
@@ -274,7 +286,14 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
                 await asyncio.sleep(0.5)
                 continue
             log.info('Wake word detected (%s)! Starting Gemini Live session...', matched)
-            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
+            await run_live_session(
+                cfg,
+                bridge,
+                play_chimes=True,
+                timer_manager=timers,
+                pte_drill=pte_drill,
+                chess_arbiter=chess_arbiter,
+            )
         except KeyboardInterrupt:
             break
         except Exception as exc:
@@ -304,11 +323,20 @@ async def _mode_wonderecho(cfg: VoiceConfig) -> None:
         camera_snapshot_url=cfg.camera_snapshot_url,
     )
     timers = _make_timer_manager(cfg)
+    pte_drill = PteDrillManager()
+    chess_arbiter = ChessArbiterManager()
     while True:
         try:
             await wait_for_wakeup(cfg.wonderecho_port, cfg.wonderecho_baud)
             log.info('Wake word detected! Starting Gemini Live session...')
-            await run_live_session(cfg, bridge, play_chimes=True, timer_manager=timers)
+            await run_live_session(
+                cfg,
+                bridge,
+                play_chimes=True,
+                timer_manager=timers,
+                pte_drill=pte_drill,
+                chess_arbiter=chess_arbiter,
+            )
         except KeyboardInterrupt:
             break
         except Exception as exc:

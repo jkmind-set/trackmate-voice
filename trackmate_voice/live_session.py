@@ -521,12 +521,109 @@ class ToolDispatcher:
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
 
-def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
-    """Build Gemini 4 Live LiveConnectConfig with English language pinning and tools."""
+MAX_AUTO_RECONNECTS = 3
+
+_NON_TRANSIENT_MARKERS = (
+    'api key',
+    'api_key',
+    'unauthenticated',
+    'permission denied',
+    '401',
+    '403',
+    'invalid_argument',
+    'invalid argument',
+    '1007',
+    '1008',
+    'client inactivity',
+)
+
+_TRANSIENT_MARKERS = (
+    '1011',
+    '1006',
+    '1012',
+    '1013',
+    'high demand',
+    'try again later',
+    'unavailable',
+    'internal error',
+    'connection closed',
+    'connection reset',
+    'goaway',
+    'go_away',
+    'service restart',
+)
+
+
+def is_transient_live_error(exc: BaseException) -> bool:
+    """Return True if a Live API / WebSocket exception is transient and safe to auto-reconnect."""
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, asyncio.TimeoutError)):
+        return True
+    msg = f'{type(exc).__name__}: {exc}'.lower()
+    if any(m in msg for m in _NON_TRANSIENT_MARKERS):
+        return False
+    return any(m in msg for m in _TRANSIENT_MARKERS)
+
+
+def build_active_state_context(
+    chess_arbiter: ChessArbiterManager,
+    pte_drill: PteDrillManager,
+) -> str:
+    """Build deterministic active-mode context string for setup / reconnect re-seeding."""
+    parts: list[str] = []
+    chess_res = chess_arbiter.resume_summary()
+    if chess_res:
+        parts.append(chess_res['context'])
+    pte_res = pte_drill.resume_summary()
+    if pte_res:
+        parts.append(pte_res['context'])
+    return ' '.join(parts)
+
+
+def build_reconnect_nudge(
+    chess_arbiter: ChessArbiterManager,
+    pte_drill: PteDrillManager,
+) -> str:
+    """Build a short post-reconnect prompt so TrackMate announces he is back and whose turn it is."""
+    chess_res = chess_arbiter.resume_summary()
+    if chess_res:
+        ann = chess_res['announcement']
+        return (
+            '[SESSION_RESUMED] The voice connection briefly refreshed and is back online. '
+            f'{chess_res["context"]} '
+            f'Say ONLY this brief confirmation right now in English: "{ann}"'
+        )
+    pte_res = pte_drill.resume_summary()
+    if pte_res:
+        ann = pte_res['announcement']
+        return (
+            '[SESSION_RESUMED] The voice connection briefly refreshed and is back online. '
+            f'{pte_res["context"]} '
+            f'Say ONLY this brief confirmation right now in English: "{ann}"'
+        )
+    return (
+        '[SESSION_RESUMED] The voice connection briefly refreshed and is back online. '
+        'Say ONLY this brief confirmation right now in English: "Back — ready when you are."'
+    )
+
+
+def build_live_config(
+    cfg: VoiceConfig,
+    types_mod: Any,
+    resumption_handle: str | None = None,
+    active_state_context: str = '',
+) -> Any:
+    """Build Gemini 4 Live LiveConnectConfig with English language pinning, tools, and session resumption."""
     system_text = SYSTEM_INSTRUCTION
     if cfg.default_location:
         system_text += (
             f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
+        )
+    if active_state_context:
+        system_text += (
+            '\nACTIVE LOCAL STATE (preserved in TrackMate memory across connection refresh — '
+            'do NOT claim there is no active game/drill; resume immediately if the user continues, '
+            'while still answering unrelated requests normally):\n'
+            f'- {active_state_context}\n'
         )
 
     live_tools = [types_mod.Tool(function_declarations=build_tool_declarations(types_mod))]
@@ -567,6 +664,10 @@ def build_live_config(cfg: VoiceConfig, types_mod: Any) -> Any:
                 silence_duration_ms=cfg.live_silence_duration_ms,
             )
         )
+    if hasattr(types_mod, 'SessionResumptionConfig'):
+        extra_cfg['session_resumption'] = types_mod.SessionResumptionConfig(
+            handle=resumption_handle,
+        )
 
     return types_mod.LiveConnectConfig(
         response_modalities=[types_mod.Modality.AUDIO],
@@ -600,8 +701,10 @@ async def run_live_session(
     greeting_text: str | None = None,
     timer_manager: TimerManager | None = None,
     local_transcriber: Any | None = None,
+    pte_drill: PteDrillManager | None = None,
+    chess_arbiter: ChessArbiterManager | None = None,
 ) -> None:
-    """Run one complete Gemini 4 Live voice session until idle timeout or farewell."""
+    """Run a Gemini 4 Live voice session with seamless GoAway/1011 reconnect and state re-seed."""
     if not cfg.gemini_api_key:
         raise RuntimeError(
             'GEMINI_API_KEY is not configured (set env var or /etc/trackmate/gemini_api_key)'
@@ -619,14 +722,12 @@ async def run_live_session(
         http_options={'api_version': 'v1beta'},
     )
 
-    live_config = build_live_config(cfg, types)
-
     speaker = AudioSpeaker(
         device=cfg.alsa_playback_device,
         echo_tail_ms=cfg.echo_tail_ms,
     )
-    pte_drill = PteDrillManager()
-    chess_arbiter = ChessArbiterManager()
+    pte_drill = pte_drill if pte_drill is not None else PteDrillManager()
+    chess_arbiter = chess_arbiter if chess_arbiter is not None else ChessArbiterManager()
     repeat_audio_chunks: list[bytes] = []
     repeat_capture_armed = False
     latest_user_turn_parts: list[str] = []
@@ -666,239 +767,343 @@ async def run_live_session(
         on_repeat_armed=set_repeat_armed,
         live_user_transcript_getter=get_live_user_transcript,
     )
-    stop_event = asyncio.Event()
-    last_activity = time.monotonic()
     silence_chunk = bytes(CAPTURE_CHUNK_BYTES)
+    resumption_handle: str | None = None
+    consecutive_drops = 0
+    is_reconnect = False
+    greeting_sent = False
 
-    log.info(
-        'Connecting to Gemini Live (%s, voice=%s, speech_lang=%s, input_langs=%s)...',
-        cfg.gemini_model,
-        cfg.voice_name,
-        cfg.speech_language,
-        ','.join(cfg.input_languages),
-    )
     try:
-        async with client.aio.live.connect(
-            model=cfg.gemini_model,
-            config=live_config,
-        ) as session:
-            log.info('Gemini Live session connected! Speak now.')
-            await speaker.start()
-            if timer_manager is not None:
-                timer_manager.set_active_speaker(speaker)
+        await speaker.start()
+        if timer_manager is not None:
+            timer_manager.set_active_speaker(speaker)
 
-            async def wait_for_speech_done() -> None:
-                # Wait briefly for TrackMate to start reading the Describe Image topic,
-                # then wait until playback finishes before starting the 25s prep timer.
-                deadline_start = time.monotonic() + 6.0
-                while not stop_event.is_set() and not speaker.is_speaking and time.monotonic() < deadline_start:
-                    await asyncio.sleep(0.1)
-                deadline_end = time.monotonic() + 15.0
-                while not stop_event.is_set() and speaker.is_speaking and time.monotonic() < deadline_end:
-                    await asyncio.sleep(0.1)
-
-            async def send_pte_cue(cue_text: str) -> None:
-                nonlocal last_activity
-                if stop_event.is_set():
-                    return
-                last_activity = time.monotonic()
-                if play_chimes:
-                    with contextlib.suppress(Exception):
-                        await speaker.write_pcm(WAKE_CHIME_PCM)
-                await session.send_realtime_input(text=cue_text)
-
-            pte_drill.set_callbacks(
-                on_cue=send_pte_cue,
-                wait_for_speech_done=wait_for_speech_done,
+        while True:
+            state_ctx = build_active_state_context(chess_arbiter, pte_drill)
+            live_config = build_live_config(
+                cfg,
+                types,
+                resumption_handle=resumption_handle,
+                active_state_context=state_ctx,
             )
+            stop_event = asyncio.Event()
+            last_activity = time.monotonic()
+            attempt_started = time.monotonic()
+            turn_completed = False
+            reconnect_reason: str | None = None
+            latest_user_turn_parts.clear()
+            set_repeat_armed(pte_drill.active and pte_drill.drill_type == 'repeat_sentence')
 
-            if greeting_text:
-                await session.send_realtime_input(text=greeting_text)
-
-            async def send_video(jpeg_bytes: bytes) -> None:
-                await session.send_realtime_input(
-                    video=types.Blob(data=jpeg_bytes, mime_type='image/jpeg')
-                )
-
-            async def mic_sender() -> None:
-                nonlocal last_activity
-                async for chunk in capture_mic_chunks(
-                    device=cfg.alsa_capture_device,
-                    stop_event=stop_event,
-                ):
-                    if stop_event.is_set():
-                        break
-                    # Half-duplex echo gate prevents speaker output from
-                    # triggering self-interruption on close-coupled mic/speaker.
-                    if not cfg.full_duplex and speaker.is_speaking:
-                        to_send = silence_chunk
-                    else:
-                        to_send = chunk
-                        # Only count loud direct speech toward raw RMS activity so
-                        # ambient room/motor hum (~0.04 RMS) doesn't block idle close.
-                        if rms_level(chunk) > 0.08:
-                            last_activity = time.monotonic()
-
-                    # Capture Repeat Sentence audio immediately after playback finishes
-                    # (do not discard the 400ms echo tail, which clips soft word-1 onsets).
-                    if repeat_capture_armed:
-                        if speaker.is_playing_audio:
-                            if repeat_audio_chunks:
-                                repeat_audio_chunks.clear()
-                        elif len(repeat_audio_chunks) < 150:  # cap at 15 s
-                            repeat_audio_chunks.append(chunk)
-                    await session.send_realtime_input(
-                        audio=types.Blob(data=to_send, mime_type='audio/pcm;rate=16000')
+            log.info(
+                '%s Gemini Live (%s, voice=%s, speech_lang=%s, input_langs=%s, resume=%s)...',
+                'Reconnecting to' if is_reconnect else 'Connecting to',
+                cfg.gemini_model,
+                cfg.voice_name,
+                cfg.speech_language,
+                ','.join(cfg.input_languages),
+                bool(resumption_handle),
+            )
+            try:
+                async with client.aio.live.connect(
+                    model=cfg.gemini_model,
+                    config=live_config,
+                ) as session:
+                    log.info(
+                        'Gemini Live session %s! Speak now.',
+                        'reconnected' if is_reconnect else 'connected',
                     )
 
-            async def receiver() -> None:
-                nonlocal last_activity
-                user_turn_parts = latest_user_turn_parts
-                model_turn_parts: list[str] = []
-                while not stop_event.is_set():
-                    async for msg in session.receive():
+                    async def wait_for_speech_done() -> None:
+                        deadline_start = time.monotonic() + 6.0
+                        while not stop_event.is_set() and not speaker.is_speaking and time.monotonic() < deadline_start:
+                            await asyncio.sleep(0.1)
+                        deadline_end = time.monotonic() + 15.0
+                        while not stop_event.is_set() and speaker.is_speaking and time.monotonic() < deadline_end:
+                            await asyncio.sleep(0.1)
+
+                    async def send_pte_cue(cue_text: str) -> None:
+                        nonlocal last_activity
                         if stop_event.is_set():
                             return
+                        last_activity = time.monotonic()
+                        if play_chimes:
+                            with contextlib.suppress(Exception):
+                                await speaker.write_pcm(WAKE_CHIME_PCM)
+                        await session.send_realtime_input(text=cue_text)
 
-                        if getattr(msg, 'go_away', None):
-                            log.info('Server GoAway received — closing session cleanly')
-                            stop_event.set()
-                            return
+                    pte_drill.set_callbacks(
+                        on_cue=send_pte_cue,
+                        wait_for_speech_done=wait_for_speech_done,
+                    )
 
-                        sc = getattr(msg, 'server_content', None)
-                        if sc:
-                            if getattr(sc, 'interrupted', False):
-                                log.info('[LIVE] Barge-in interrupted')
-                                await speaker.interrupt()
+                    if is_reconnect:
+                        await session.send_realtime_input(
+                            text=build_reconnect_nudge(chess_arbiter, pte_drill)
+                        )
+                    elif greeting_text and not greeting_sent:
+                        greeting_sent = True
+                        await session.send_realtime_input(text=greeting_text)
 
-                            in_tr = getattr(sc, 'input_transcription', None)
-                            if in_tr and getattr(in_tr, 'text', None):
-                                text = in_tr.text.strip()
-                                if text:
-                                    user_turn_parts.append(text)
-                                    log.info('[USER] %s', text)
+                    async def send_video(jpeg_bytes: bytes) -> None:
+                        await session.send_realtime_input(
+                            video=types.Blob(data=jpeg_bytes, mime_type='image/jpeg')
+                        )
+
+                    async def mic_sender() -> None:
+                        nonlocal last_activity
+                        async for chunk in capture_mic_chunks(
+                            device=cfg.alsa_capture_device,
+                            stop_event=stop_event,
+                        ):
+                            if stop_event.is_set():
+                                break
+                            # Half-duplex echo gate prevents speaker output from
+                            # triggering self-interruption on close-coupled mic/speaker.
+                            if not cfg.full_duplex and speaker.is_speaking:
+                                to_send = silence_chunk
+                            else:
+                                to_send = chunk
+                                # Only count loud direct speech toward raw RMS activity so
+                                # ambient room/motor hum (~0.04 RMS) doesn't block idle close.
+                                if rms_level(chunk) > 0.08:
                                     last_activity = time.monotonic()
 
-                            out_tr = getattr(sc, 'output_transcription', None)
-                            if out_tr and getattr(out_tr, 'text', None):
-                                text = out_tr.text.strip()
-                                if text:
-                                    model_turn_parts.append(text)
-                                    log.info('[TRACKMATE] %s', text)
-                                    last_activity = time.monotonic()
+                            # Capture Repeat Sentence audio immediately after playback finishes
+                            # (do not discard the 400ms echo tail, which clips soft word-1 onsets).
+                            if repeat_capture_armed:
+                                if speaker.is_playing_audio:
+                                    if repeat_audio_chunks:
+                                        repeat_audio_chunks.clear()
+                                elif len(repeat_audio_chunks) < 150:  # cap at 15 s
+                                    repeat_audio_chunks.append(chunk)
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=to_send, mime_type='audio/pcm;rate=16000')
+                            )
 
-                            model_turn = getattr(sc, 'model_turn', None)
-                            if model_turn and getattr(model_turn, 'parts', None):
-                                # Process ALL parts in each server event.
-                                for part in model_turn.parts:
-                                    inline = getattr(part, 'inline_data', None)
-                                    if inline and getattr(inline, 'data', None):
-                                        last_activity = time.monotonic()
-                                        await speaker.write_pcm(inline.data)
+                    async def receiver() -> None:
+                        nonlocal last_activity, resumption_handle, reconnect_reason, turn_completed, consecutive_drops
+                        user_turn_parts = latest_user_turn_parts
+                        model_turn_parts: list[str] = []
+                        while not stop_event.is_set():
+                            async for msg in session.receive():
+                                if stop_event.is_set():
+                                    return
 
-                            if getattr(sc, 'turn_complete', False):
-                                if user_turn_parts or model_turn_parts:
+                                upd = getattr(msg, 'session_resumption_update', None)
+                                if upd and getattr(upd, 'resumable', False) and getattr(upd, 'new_handle', None):
+                                    resumption_handle = upd.new_handle
+
+                                go_away = getattr(msg, 'go_away', None)
+                                if go_away:
                                     log.info(
-                                        '[TURN_SUMMARY] user="%s" -> trackmate="%s"',
-                                        ' '.join(user_turn_parts),
-                                        ' '.join(model_turn_parts),
+                                        'Server GoAway received (time_left=%s) — scheduling seamless reconnect',
+                                        getattr(go_away, 'time_left', None),
                                     )
-                                    if (
-                                        pte_drill.describe_phase == 'speaking'
-                                        and user_turn_parts
-                                        and model_turn_parts
-                                    ):
-                                        pte_drill.finish_describe_speaking()
-                                    user_turn_parts.clear()
-                                    model_turn_parts.clear()
-                                last_activity = time.monotonic()
-                                if dispatcher.end_requested:
-                                    # Allow queued farewell audio to finish playing.
-                                    while speaker.is_speaking:
-                                        await asyncio.sleep(0.1)
+                                    reconnect_reason = 'go_away'
                                     stop_event.set()
                                     return
 
-                        tool_call = getattr(msg, 'tool_call', None)
-                        if tool_call and getattr(tool_call, 'function_calls', None):
-                            last_activity = time.monotonic()
-                            responses = []
-                            for call in tool_call.function_calls:
-                                call_args = dict(call.args) if call.args else {}
-                                result = await dispatcher.execute(
-                                    call.name, call_args, send_video_cb=None
-                                )
-                                image_jpeg = result.pop('_image_jpeg', None)
-                                fr_parts = None
-                                if image_jpeg and hasattr(types, 'FunctionResponsePart') and hasattr(types, 'FunctionResponseBlob'):
-                                    fr_parts = [
-                                        types.FunctionResponsePart(
-                                            inline_data=types.FunctionResponseBlob(
-                                                mime_type='image/jpeg',
-                                                data=image_jpeg,
+                                sc = getattr(msg, 'server_content', None)
+                                if sc:
+                                    if getattr(sc, 'interrupted', False):
+                                        log.info('[LIVE] Barge-in interrupted')
+                                        await speaker.interrupt()
+
+                                    in_tr = getattr(sc, 'input_transcription', None)
+                                    if in_tr and getattr(in_tr, 'text', None):
+                                        text = in_tr.text.strip()
+                                        if text:
+                                            user_turn_parts.append(text)
+                                            log.info('[USER] %s', text)
+                                            last_activity = time.monotonic()
+
+                                    out_tr = getattr(sc, 'output_transcription', None)
+                                    if out_tr and getattr(out_tr, 'text', None):
+                                        text = out_tr.text.strip()
+                                        if text:
+                                            model_turn_parts.append(text)
+                                            log.info('[TRACKMATE] %s', text)
+                                            last_activity = time.monotonic()
+
+                                    model_turn = getattr(sc, 'model_turn', None)
+                                    if model_turn and getattr(model_turn, 'parts', None):
+                                        # Process ALL parts in each server event.
+                                        for part in model_turn.parts:
+                                            inline = getattr(part, 'inline_data', None)
+                                            if inline and getattr(inline, 'data', None):
+                                                last_activity = time.monotonic()
+                                                await speaker.write_pcm(inline.data)
+
+                                    if getattr(sc, 'turn_complete', False):
+                                        turn_completed = True
+                                        consecutive_drops = 0
+                                        if user_turn_parts or model_turn_parts:
+                                            log.info(
+                                                '[TURN_SUMMARY] user="%s" -> trackmate="%s"',
+                                                ' '.join(user_turn_parts),
+                                                ' '.join(model_turn_parts),
+                                            )
+                                            if (
+                                                pte_drill.describe_phase == 'speaking'
+                                                and user_turn_parts
+                                                and model_turn_parts
+                                            ):
+                                                pte_drill.finish_describe_speaking()
+                                            user_turn_parts.clear()
+                                            model_turn_parts.clear()
+                                        last_activity = time.monotonic()
+                                        if dispatcher.end_requested:
+                                            # Allow queued farewell audio to finish playing.
+                                            while speaker.is_speaking:
+                                                await asyncio.sleep(0.1)
+                                            stop_event.set()
+                                            return
+
+                                tool_call = getattr(msg, 'tool_call', None)
+                                if tool_call and getattr(tool_call, 'function_calls', None):
+                                    last_activity = time.monotonic()
+                                    responses = []
+                                    for call in tool_call.function_calls:
+                                        call_args = dict(call.args) if call.args else {}
+                                        result = await dispatcher.execute(
+                                            call.name, call_args, send_video_cb=None
+                                        )
+                                        image_jpeg = result.pop('_image_jpeg', None)
+                                        fr_parts = None
+                                        if image_jpeg and hasattr(types, 'FunctionResponsePart') and hasattr(types, 'FunctionResponseBlob'):
+                                            fr_parts = [
+                                                types.FunctionResponsePart(
+                                                    inline_data=types.FunctionResponseBlob(
+                                                        mime_type='image/jpeg',
+                                                        data=image_jpeg,
+                                                    )
+                                                )
+                                            ]
+                                        elif image_jpeg:
+                                            await send_video(image_jpeg)
+                                            await asyncio.sleep(0.25)
+                                        responses.append(
+                                            types.FunctionResponse(
+                                                id=call.id,
+                                                name=call.name,
+                                                response=result,
+                                                parts=fr_parts,
                                             )
                                         )
-                                    ]
-                                elif image_jpeg:
-                                    await send_video(image_jpeg)
-                                    await asyncio.sleep(0.25)
-                                responses.append(
-                                    types.FunctionResponse(
-                                        id=call.id,
-                                        name=call.name,
-                                        response=result,
-                                        parts=fr_parts,
-                                    )
+                                    await session.send_tool_response(function_responses=responses)
+
+                    async def idle_watchdog() -> None:
+                        nonlocal last_activity
+                        while not stop_event.is_set():
+                            await asyncio.sleep(1.0)
+                            if speaker.is_speaking or pte_drill.is_describe_timer_running:
+                                if pte_drill.is_describe_timer_running:
+                                    # Keep session alive across 25s silent prep & 40s monologue
+                                    last_activity = time.monotonic()
+                                continue
+                            effective_idle = (
+                                max(cfg.idle_timeout_sec, 300.0)
+                                if (chess_arbiter.active and not chess_arbiter.game_over)
+                                else cfg.idle_timeout_sec
+                            )
+                            if (time.monotonic() - last_activity) >= effective_idle:
+                                log.info(
+                                    'Session idle for %.0fs — closing cleanly to save quota',
+                                    effective_idle,
                                 )
-                            await session.send_tool_response(function_responses=responses)
+                                stop_event.set()
+                                return
 
-            async def idle_watchdog() -> None:
-                nonlocal last_activity
-                while not stop_event.is_set():
-                    await asyncio.sleep(1.0)
-                    if speaker.is_speaking or pte_drill.is_describe_timer_running:
-                        if pte_drill.is_describe_timer_running:
-                            # Keep session alive across 25s silent prep & 40s monologue
-                            last_activity = time.monotonic()
-                        continue
-                    effective_idle = (
-                        max(cfg.idle_timeout_sec, 300.0)
-                        if (chess_arbiter.active and not chess_arbiter.game_over)
-                        else cfg.idle_timeout_sec
+                    tasks = [
+                        asyncio.create_task(mic_sender(), name='mic_sender'),
+                        asyncio.create_task(receiver(), name='receiver'),
+                        asyncio.create_task(idle_watchdog(), name='idle_watchdog'),
+                    ]
+                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    stop_event.set()
+                    for t in done:
+                        exc = t.exception()
+                        if exc and not isinstance(exc, asyncio.CancelledError):
+                            log.warning('Task %s failed: %r', t.get_name(), exc)
+                        else:
+                            log.info('Session ended by task: %s', t.get_name())
+                    for t in pending:
+                        t.cancel()
+                    for t in pending:
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await t
+                    for t in done:
+                        exc = t.exception()
+                        if exc and not isinstance(exc, asyncio.CancelledError):
+                            if not dispatcher.end_requested and is_transient_live_error(exc):
+                                reconnect_reason = f'transient_error: {exc}'
+                            else:
+                                raise exc
+            except Exception as exc:
+                if dispatcher.end_requested:
+                    break
+                if resumption_handle is not None:
+                    log.warning(
+                        'Live resume with handle failed (%r) — clearing handle and re-seeding fresh session',
+                        exc,
                     )
-                    if (time.monotonic() - last_activity) >= effective_idle:
-                        log.info(
-                            'Session idle for %.0fs — closing cleanly to save quota',
-                            effective_idle,
-                        )
-                        stop_event.set()
-                        return
-
-            tasks = [
-                asyncio.create_task(mic_sender(), name='mic_sender'),
-                asyncio.create_task(receiver(), name='receiver'),
-                asyncio.create_task(idle_watchdog(), name='idle_watchdog'),
-            ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            stop_event.set()
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, asyncio.CancelledError):
-                    log.warning('Task %s failed: %r', t.get_name(), exc)
+                    resumption_handle = None
+                    reconnect_reason = 'stale_handle_fallback'
+                elif is_transient_live_error(exc):
+                    reconnect_reason = f'transient_connect_error: {exc}'
                 else:
-                    log.info('Session ended by task: %s', t.get_name())
-            for t in pending:
-                t.cancel()
-            for t in pending:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await t
-            for t in done:
-                exc = t.exception()
-                if exc and not isinstance(exc, asyncio.CancelledError):
-                    raise exc
+                    raise
+            finally:
+                pte_drill.detach_session()
+
+            if dispatcher.end_requested or reconnect_reason is None:
+                break
+
+            if reconnect_reason == 'stale_handle_fallback':
+                is_reconnect = True
+                await asyncio.sleep(0.3)
+                continue
+
+            if reconnect_reason == 'go_away':
+                # Let any already-buffered reply finish playing cleanly before reconnecting.
+                drain_deadline = time.monotonic() + 2.0
+                while speaker.is_speaking and time.monotonic() < drain_deadline:
+                    await asyncio.sleep(0.1)
+                if turn_completed or (time.monotonic() - attempt_started) >= 15.0:
+                    consecutive_drops = 0
+                else:
+                    consecutive_drops += 1
+                if consecutive_drops > MAX_AUTO_RECONNECTS:
+                    log.warning('Exceeded %d consecutive GoAway reconnects — returning to standby', MAX_AUTO_RECONNECTS)
+                    break
+                is_reconnect = True
+                await asyncio.sleep(0.3)
+                continue
+
+            # Transient WebSocket/API drop (e.g., 1011 high demand)
+            if turn_completed or (time.monotonic() - attempt_started) >= 15.0:
+                consecutive_drops = 1
+            else:
+                consecutive_drops += 1
+            if consecutive_drops > MAX_AUTO_RECONNECTS:
+                log.warning(
+                    'Transient Live errors persisted after %d reconnect attempts — returning to standby (local game/drill state preserved)',
+                    MAX_AUTO_RECONNECTS,
+                )
+                break
+            backoff = min(3.0, float(consecutive_drops))
+            log.info(
+                'Transient Live drop (%s) — auto-reconnecting in %.1fs (attempt %d/%d, resume=%s)...',
+                reconnect_reason,
+                backoff,
+                consecutive_drops,
+                MAX_AUTO_RECONNECTS,
+                bool(resumption_handle),
+            )
+            is_reconnect = True
+            await asyncio.sleep(backoff)
     finally:
-        pte_drill.reset()
-        chess_arbiter.reset()
+        pte_drill.detach_session()
         if timer_manager is not None:
             timer_manager.set_active_speaker(None)
         await speaker.close()

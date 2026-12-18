@@ -936,6 +936,53 @@ class PteDrillManager:
             ),
         }
 
+    def detach_session(self) -> None:
+        """Detach session-bound callbacks/timers without losing drill progress, round, or tier lock."""
+        self._cancel_timer()
+        self._on_cue = None
+        self._wait_for_speech_done = None
+
+    def resume_summary(self) -> dict[str, Any] | None:
+        """Return compact deterministic drill state for re-seeding after a cloud WebSocket drop."""
+        if not self.active:
+            return None
+        drill_label = {
+            'repeat_sentence': 'Repeat Sentence',
+            'read_aloud': 'Read Aloud',
+            'describe_image': 'Describe Image',
+        }.get(self.drill_type or '', 'PTE drill')
+        tier_note = (
+            f'locked_tier={self.locked_tier}'
+            if self.locked_tier is not None
+            else f'current_tier={self.current_tier}'
+        )
+        cur_text = ''
+        if self.current_item:
+            if 'sentence' in self.current_item:
+                cur_text = f' current_sentence="{self.current_item["sentence"]}"'
+            elif 'prompt' in self.current_item:
+                cur_text = f' current_topic="{self.current_item["prompt"]}"'
+        if self.drill_type and self.round_num > 0:
+            ann = f'Back — still in {drill_label}, round {self.round_num}. Ready to retry or move on?'
+        elif self.drill_type:
+            ann = f'Back — {drill_label} is active.'
+        else:
+            ann = 'Back — which PTE drill would you like: Repeat Sentence, Read Aloud, or Describe Image?'
+        ctx = (
+            f'PTE Speaking Drill mode is ALREADY ACTIVE in local memory: '
+            f'drill_type={self.drill_type or "unselected"}, round={self.round_num}, {tier_note}, '
+            f'portal_disclaimer_spoken={self.portal_disclaimer_spoken}.{cur_text} '
+            'Continue calling PTE drill tools normally (remember strict no-scoring rules).'
+        )
+        return {
+            'active': True,
+            'announcement': ann,
+            'context': ctx,
+            'drill_type': self.drill_type,
+            'round': self.round_num,
+            'locked_tier': self.locked_tier,
+        }
+
     def reset(self) -> None:
         """Clear all drill state and cancel any active Describe Image timer."""
         self._cancel_timer()

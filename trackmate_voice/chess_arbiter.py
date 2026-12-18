@@ -330,6 +330,48 @@ class ChessArbiterManager:
         self.pending_disambiguation.clear()
         self.pending_promotion = None
 
+    def resume_summary(self) -> dict[str, Any] | None:
+        """Return compact deterministic state for re-seeding after a cloud WebSocket drop."""
+        if not self.active or self.game_over:
+            return None
+        if self.awaiting_players:
+            return {
+                'active': True,
+                'announcement': 'Back — who is playing White and who is playing Black?',
+                'context': (
+                    'Chess Arbitrator mode is active and awaiting player names (White and Black). '
+                    'No moves have been played yet.'
+                ),
+            }
+        player = self._side_name(self.board.turn)
+        side = self._color_word(self.board.turn)
+        in_check = self.board.is_check()
+        last_move = self.plain_history[-1] if self.plain_history else 'none'
+        if self.pending_promotion is not None:
+            ann = 'Back — promote to queen?'
+            pending_note = ' Pending promotion confirmation ("Promote to queen?").'
+        elif self.pending_disambiguation:
+            opts = [chess.square_name(m.from_square) for m in self.pending_disambiguation]
+            ann = f'Back — which piece: {" or ".join(opts)}?'
+            pending_note = f' Pending disambiguation between {", ".join(opts)}.'
+        else:
+            ann = f'Back — {player} to move, in check.' if in_check else f'Back — {player} to move.'
+            pending_note = ''
+        ctx = (
+            f'Chess Arbitrator mode is ALREADY ACTIVE in local memory: '
+            f'White={self.white_player}, Black={self.black_player}, '
+            f'half_moves={len(self.board.move_stack)}, last_move="{last_move}", '
+            f'to_move={player} ({side}), in_check={in_check}, FEN="{self.board.fen()}".'
+            f'{pending_note} Continue calling the chess tools normally.'
+        )
+        return {
+            'active': True,
+            'announcement': ann,
+            'context': ctx,
+            'player_to_move': player,
+            'half_moves_played': len(self.board.move_stack),
+        }
+
     def export_pgn(self) -> str:
         """Render clean PGN string containing headers and move list only (no side-talk)."""
         game = chess.pgn.Game.from_board(self.board)

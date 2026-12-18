@@ -73,7 +73,7 @@ Play chess on a physical board while TrackMate tracks the position deterministic
 - **Exit cleanly**: say **"Stop chess"** or **"End game"** to clear chess state and return to normal conversation.
 - **v1 Scope Notes**:
   - **Voice-announced moves only** — no camera board recognition in v1.
-  - **Session-scoped only** — game state lives in memory for the active session and does **not** persist across a service restart.
+  - **Session-scoped only** — game state lives in memory in the running voice service (surviving transient Gemini Live `GoAway` / `1011` reconnects via automatic resumption + deterministic re-seed until explicitly stopped or goodbye) and does **not** persist across a service restart.
   - **No chess clock in v1** — timing is out of scope for v1 and noted as a possible v2 addition.
   - **Side-talk & English lock**: casual conversation and Malayalam side-talk between moves are ignored; all replies remain strictly English-only.
 

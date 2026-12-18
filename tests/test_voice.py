@@ -22,7 +22,10 @@ from trackmate_voice.live_session import (
     SYSTEM_INSTRUCTION,
     ToolDispatcher,
     _trim_pcm_silence,
+    build_active_state_context,
     build_live_config,
+    build_reconnect_nudge,
+    is_transient_live_error,
 )
 from trackmate_voice.pte_drill import (
     DESCRIBE_IMAGE_BANK,
@@ -1096,6 +1099,103 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('strictly English-only (no exceptions)', SYSTEM_INSTRUCTION)
         self.assertIn('NEVER judge move legality', SYSTEM_INSTRUCTION)
         self.assertIn('corrects a misheard last move', SYSTEM_INSTRUCTION)
+
+    def test_resumption_config_transient_errors_and_state_survival(self):
+        # 1. Transient vs non-transient Live API error classification
+        self.assertTrue(is_transient_live_error(RuntimeError('1011 None. This model is currently experiencing high demand.')))
+        self.assertTrue(is_transient_live_error(RuntimeError('1006 abnormal connection closed')))
+        self.assertTrue(is_transient_live_error(ConnectionResetError('reset by peer')))
+        self.assertTrue(is_transient_live_error(TimeoutError('timed out')))
+        self.assertFalse(is_transient_live_error(RuntimeError('401 Unauthenticated: invalid API key')))
+        self.assertFalse(is_transient_live_error(RuntimeError('1008 Session closed due to client inactivity.')))
+        self.assertFalse(is_transient_live_error(RuntimeError('400 INVALID_ARGUMENT')))
+
+        # 2. Chess state survives cloud drop & produces exact "Back — Shinu to move." nudge + re-seed
+        arb = ChessArbiterManager()
+        pte = PteDrillManager()
+        self.assertEqual(build_active_state_context(arb, pte), '')
+
+        arb.start_game('John', 'Shinu')
+        arb.make_move('e4')
+        res = arb.resume_summary()
+        self.assertIsNotNone(res)
+        self.assertEqual(res['announcement'], 'Back — Shinu to move.')
+        self.assertIn('White=John', res['context'])
+        self.assertIn('Black=Shinu', res['context'])
+        self.assertIn('FEN=', res['context'])
+
+        nudge = build_reconnect_nudge(arb, pte)
+        self.assertIn('Back — Shinu to move.', nudge)
+
+        # 3. PTE drill detach_session preserves Shinu's round, tier lock, and current item
+        pte.start_drill('repeat_sentence')
+        pte.next_item()  # round 2
+        pte.next_item()  # round 3 (tier 2)
+        pte.next_item()  # round 4 (tier 2)
+        r5 = pte.next_item(difficulty='too long')  # round 5, locked tier 1
+        self.assertEqual(r5['round'], 5)
+        self.assertEqual(pte.locked_tier, 1)
+        prev_sentence = r5['sentence']
+
+        pte.detach_session()
+        self.assertTrue(pte.active)
+        self.assertEqual(pte.round_num, 5)
+        self.assertEqual(pte.locked_tier, 1)
+        self.assertEqual(pte.current_item['sentence'], prev_sentence)
+
+        pte_res = pte.resume_summary()
+        self.assertIsNotNone(pte_res)
+        self.assertIn('Repeat Sentence', pte_res['announcement'])
+        self.assertIn('round 5', pte_res['announcement'])
+        self.assertIn('locked_tier=1', pte_res['context'])
+
+        # Next item after simulated drop STILL stays locked at Tier 1 (8-9 words)
+        r6 = pte.next_item()
+        self.assertEqual(r6['round'], 6)
+        self.assertEqual(r6['difficulty_tier'], 1)
+        self.assertLessEqual(r6['word_count'], 9)
+
+        # 4. build_live_config wires SessionResumptionConfig(handle=...) and active_state_context
+        class _FakeObj:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        fake_types = SimpleNamespace(
+            Modality=SimpleNamespace(AUDIO='AUDIO'),
+            FunctionDeclaration=lambda **kw: _FakeObj(**kw),
+            Tool=lambda **kw: _FakeObj(**kw),
+            GoogleSearch=lambda **kw: _FakeObj(**kw),
+            PrebuiltVoiceConfig=lambda **kw: _FakeObj(**kw),
+            VoiceConfig=lambda **kw: _FakeObj(**kw),
+            SpeechConfig=lambda **kw: _FakeObj(**kw),
+            Part=lambda **kw: _FakeObj(**kw),
+            Content=lambda **kw: _FakeObj(**kw),
+            AudioTranscriptionConfig=lambda **kw: _FakeObj(**kw),
+            EndSensitivity=SimpleNamespace(END_SENSITIVITY_LOW='END_SENSITIVITY_LOW'),
+            AutomaticActivityDetection=lambda **kw: _FakeObj(**kw),
+            RealtimeInputConfig=lambda **kw: _FakeObj(**kw),
+            SessionResumptionConfig=lambda **kw: _FakeObj(**kw),
+            LiveConnectConfig=lambda **kw: _FakeObj(**kw),
+        )
+        cfg = VoiceConfig(gemini_api_key='fake-key')
+        ctx = build_active_state_context(arb, pte)
+        live_cfg = build_live_config(cfg, fake_types, resumption_handle='handle-xyz', active_state_context=ctx)
+        self.assertEqual(live_cfg.session_resumption.handle, 'handle-xyz')
+        sys_txt = live_cfg.system_instruction.parts[0].text
+        self.assertIn('ACTIVE LOCAL STATE', sys_txt)
+        self.assertIn('White=John, Black=Shinu', sys_txt)
+        self.assertIn('locked_tier=1', sys_txt)
+
+        # 5. Explicit end_conversation clears BOTH chess and PTE state cleanly
+        async def check_explicit_clear():
+            bridge = TrackMateBridge(bridge_url='http://127.0.0.1:1', api_token='')
+            disp = ToolDispatcher(bridge, pte_drill=pte, chess_arbiter=arb)
+            await disp.execute('end_conversation', {})
+            self.assertFalse(arb.active)
+            self.assertFalse(pte.active)
+            self.assertEqual(build_active_state_context(arb, pte), '')
+
+        asyncio.run(check_explicit_clear())
 
 
 if __name__ == '__main__':
