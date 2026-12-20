@@ -23,10 +23,10 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
                                      find_me, look_around, end_conversation)
 ```
 
-### Why Host-Side (Outside Docker)?
-- Direct Pi 5 ALSA `/dev/snd` and WonderEchoPro serial access with zero Docker audio headaches.
+### Why Host-Side on Pi 5 (Outside Docker, Separate from Future Jetson)?
+- **Pi 5 remains the boss** for Nav2, LiDAR, STM32, safety guards, voice, chess, and future arm control; direct Pi 5 ALSA `/dev/snd` and WonderEchoPro serial access avoids Docker audio complexity.
 - Runs in a clean Python 3.11 `.venv` using native `arecord`/`aplay` subprocess streaming (no `pyaudio`/`portaudio` C builds).
-- Completely isolated from Nav2/ROS 2 — a cloud WebSocket disconnect can never affect robot navigation.
+- Completely isolated from Nav2/ROS 2 and from the planned **Jetson Orin Nano Super** vision GPU coprocessor (*JetPack/storage setup pending*, Ethernet ROS 2 Humble `Pi 5 ↔ Jetson`, Aurora 930 USB 3 → Jetson) — a cloud WebSocket drop or Jetson crash can never affect robot navigation, driving safety, voice, or offline chess.
 
 ---
 
@@ -92,9 +92,11 @@ Play solo against TrackMate on your physical board while Arbitrator mode (John v
   - **"Give me a hint"** runs a **separate** short-lived full-strength Stockfish instance (so opponent strength is never contaminated) and gives one labelled hint + short reason. No unsolicited hints or eval commentary during play.
   - **"I offer a draw"** lets Stockfish evaluate and accept or decline; after checkmate/resign/draw, say yes when offered a **short blunder review** (top 2–3 turning points) and the clean PGN logs to `journalctl`.
 
-### Roadmap Note — Future Camera Board Vision (Not Built Yet)
+### Roadmap Note — Future Camera Board Vision & Jetson Vision Coprocessor (Not Built Yet)
 
-Once the camera tilt mount is installed, board vision should use **change detection rather than piece classification**: a known starting position plus `python-chess` legal moves tightly constrain what a changed-squares diff can mean, so TrackMate can propose the detected move and wait for voice confirmation before applying it. Prerequisites to verify then: desk-side top-down-ish angle, board filling the frame, high-contrast pieces, and fixed lighting.
+In TrackMate's planned dual-compute architecture (see `docs/HARDWARE.md` in `trackmate-ros2`; **JetPack/storage setup pending**), an onboard **Jetson Orin Nano Super** acts as a **vision-only GPU coprocessor** over Ethernet ROS 2 Humble (`Pi 5 ↔ Jetson`), with the **Aurora 930 Pro** connected via USB 3 to the Jetson (and mounted **eye-in-hand above the gripper** once the future onboard arm is installed; Pi 5 retains arm control, voice, chess, Nav2, and safety so a Jetson crash only stops vision).
+
+Once the eye-in-hand camera view and Jetson vision pipeline are active, board vision should use **change detection rather than piece classification**: a known starting position plus `python-chess` legal moves tightly constrain what a changed-squares diff can mean, so TrackMate can propose the detected move and wait for voice confirmation before applying it. Prerequisites to verify then: desk-side top-down-ish angle, board filling the frame, high-contrast pieces, and fixed lighting.
 
 ---
 
