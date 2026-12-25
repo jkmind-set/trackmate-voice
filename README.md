@@ -26,7 +26,7 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 ### Why Host-Side on Pi 5 (Outside Docker, Separate from Future Jetson)?
 - **Pi 5 remains the boss** for Nav2, LiDAR, STM32, safety guards, voice, chess, and future arm control; direct Pi 5 ALSA `/dev/snd` and WonderEchoPro serial access avoids Docker audio complexity.
 - Runs in a clean Python 3.11 `.venv` using native `arecord`/`aplay` subprocess streaming (no `pyaudio`/`portaudio` C builds).
-- Completely isolated from Nav2/ROS 2 and from the planned **Jetson Orin Nano Super** vision GPU coprocessor (*JetPack 7.2.1 / ROS 2 Jazzy native [Humble Docker fallback]*, Ethernet `Pi 5 ↔ Jetson`, Aurora 930 USB 3 → Jetson) — a cloud WebSocket drop or Jetson crash can never affect robot navigation, driving safety, voice, or offline chess.
+- Completely isolated from Nav2/ROS 2 and from the **Jetson Orin Nano Super** vision GPU coprocessor (`trackmate-jetson`, L4T R39.2.2 / **ROS 2 Jazzy native**, dedicated 1 Gbps Ethernet `Pi 5 ↔ Jetson`, Aurora 930 USB 3 → Jetson) — a cloud WebSocket drop or Jetson crash can never affect robot navigation, driving safety, voice, or offline chess.
 
 ---
 
@@ -94,7 +94,7 @@ Play solo against TrackMate on your physical board while Arbitrator mode (John v
 
 ### Roadmap Note — Future Camera Board Vision & Jetson Vision Coprocessor (Not Built Yet)
 
-In TrackMate's planned dual-compute architecture (see `docs/HARDWARE.md` in `trackmate-ros2`), an onboard **Jetson Orin Nano Super** (JetPack 7.2.1 / **ROS 2 Jazzy native**, Humble Docker optional fallback) acts as a **vision-only GPU coprocessor** over Ethernet ROS 2 (`Pi 5 ↔ Jetson`), with the **Aurora 930 Pro** connected via USB 3 to the Jetson (and mounted **eye-in-hand above the gripper** once the future onboard arm is installed; Pi 5 retains arm control, voice, chess, Nav2, and safety so a Jetson crash only stops vision).
+In TrackMate's dual-compute architecture (see `docs/HARDWARE.md` in `trackmate-ros2`), the **Jetson Orin Nano Super** (`trackmate-jetson`, L4T R39.2.2 / **ROS 2 Jazzy native**) acts as a **vision-only GPU coprocessor** over dedicated 1 Gbps Ethernet ROS 2 (`Pi 5 ↔ Jetson`), with the **Aurora 930 Pro** running natively on Jetson USB 3 (and planned for **eye-in-hand above the gripper** once the future onboard arm is installed; Pi 5 retains arm control, voice, chess, Nav2, and safety so a Jetson crash only stops vision).
 
 Once the eye-in-hand camera view and Jetson vision pipeline are active, board vision should use **change detection rather than piece classification**: a known starting position plus `python-chess` legal moves tightly constrain what a changed-squares diff can mean, so TrackMate can propose the detected move and wait for voice confirmation before applying it. Prerequisites to verify then: desk-side top-down-ish angle, board filling the frame, high-contrast pieces, and fixed lighting.
 
