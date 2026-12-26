@@ -36,11 +36,12 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 |---|---|
 | `get_status` | Reads `GET :8090/api/status` (current room, battery %, charging, nav state) |
 | `list_rooms` | Reads `GET :8090/api/rooms` |
-| `go_to_room(room)` | Validates room name, calls `POST :8090/api/go/<room>` with Bearer token |
-| `stop_robot` | Immediate E-STOP via `POST :8090/api/stop` |
+| `go_to_room(room, unplugged_confirmed?)` | Validates room name, enforces `8200 mV` float-rail charging guard (accepts `unplugged_confirmed=true` only for `float_rail`, never active charging), calls `POST :8090/api/go/<room>` |
+| `stop_robot` | Immediate E-STOP via `POST :8090/api/stop` (also stops any active light show) |
 | `find_me` | Triggers LiDAR scan-match localization (`POST :8090/api/localize`) |
 | `look_around` | Grabs a single JPEG from `:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image` and injects it into the live session's video input on demand (zero continuous video token cost) |
-| `get_weather` / `get_news` / `get_time` | Live Open-Meteo weather, Google News RSS headlines, and local clock (`BLOCKING`) |
+| `list_shows` / `start_show` / `stop_show` | Controls TrackMate's onboard RGB lights, buzzer & interactive LiDAR games (`trackmate-show`: `christmas`, `police`, `radar`, `fireworks`, `redlight`, `rainbow`, `disco`, `breathing`, `morse`) — lights-only safe default, `8200 mV` float-rail lock, fast spoken stop (`BLOCKING`) |
+| `get_weather` / `get_news(topic?, offset?)` / `get_time` | Live Open-Meteo weather, paginated Google News RSS headlines (`offset` for next stories), and local clock (`BLOCKING`) |
 | `set_timer` / `list_timers` / `cancel_timer` | Local countdown timers that ring on TrackMate's speaker (`BLOCKING`, persists across standby) |
 | `start_pte_drill` / `next_pte_item` / `retry_pte_item` / `evaluate_repeat_sentence` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence with deterministic dual-ear Moonshine/Gemini reconciliation + retry/go-back, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
 | `start_chess` / `make_chess_move` / `undo_chess_move` / `chess_status` / `end_chess` | Deterministic offline `python-chess` arbitrator for physical-board voice games (`BLOCKING`, validates legality/endings, logs PGN on game end) |
