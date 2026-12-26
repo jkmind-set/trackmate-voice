@@ -74,21 +74,36 @@ class TrackMateBridge:
             return {'ok': True, 'rooms': rooms}
         return data
 
-    def go_to_room(self, room: str) -> dict[str, Any]:
+    def go_to_room(self, room: str, *, unplugged_confirmed: bool = False) -> dict[str, Any]:
         slug = room.strip().lower()
         if not slug:
             return {'ok': False, 'error': 'Room name is required'}
 
-        # Safety guard (fail-closed): NEVER drive unless bridge explicitly confirms charging is False.
+        # Safety guard (fail-closed): NEVER drive unless bridge explicitly confirms charging is False
+        # (or user explicitly confirmed unplug for a float_rail full-pack reading).
         status = self.get_status()
         charging = status.get('charging')
+        charging_source = status.get('charging_source')
+        batt_mv = status.get('battery_mv')
         if charging is True:
-            return {
-                'ok': False,
-                'blocked_reason': 'charging',
-                'error': 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.',
-            }
-        if charging is not False:
+            if unplugged_confirmed and charging_source == 'float_rail':
+                pass
+            else:
+                if charging_source == 'float_rail' and isinstance(batt_mv, (int, float)):
+                    err = (
+                        f'Battery is at {batt_mv / 1000.0:.2f} volts, so TrackMate may still be plugged into the charger. '
+                        'Please unplug the charging cable first, or tell me you unplugged it if the cord is already out.'
+                    )
+                else:
+                    err = 'TrackMate is currently plugged into the charger. Please unplug the charging cable before driving.'
+                return {
+                    'ok': False,
+                    'blocked_reason': 'charging',
+                    'charging_source': charging_source,
+                    'can_confirm_unplugged': charging_source == 'float_rail',
+                    'error': err,
+                }
+        elif charging is not False:
             return {
                 'ok': False,
                 'blocked_reason': 'charging_unknown',
@@ -111,7 +126,8 @@ class TrackMateBridge:
                     'error': f'Unknown room "{room}". Valid rooms: {", ".join(sorted(by_id.values()))}',
                 }
             slug = resolved
-        return self._request_json('POST', f'/api/go/{urllib.parse.quote(slug, safe="")}')
+        qs = '?unplugged=true' if unplugged_confirmed else ''
+        return self._request_json('POST', f'/api/go/{urllib.parse.quote(slug, safe="")}{qs}')
 
     def stop_robot(self) -> dict[str, Any]:
         return self._request_json('POST', '/api/stop')

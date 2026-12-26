@@ -26,6 +26,7 @@ from .config import VoiceConfig
 from .kws_wake import KwsWakeDetector, wait_for_kws_wakeup
 from .live_session import run_live_session
 from .pte_drill import PteDrillManager
+from .shows import ShowManager
 from .vad_asr_wake import VadAsrWakeDetector, wait_for_vad_asr_wakeup
 from .wakeup import WonderEchoParser, wait_for_wakeup
 
@@ -141,6 +142,7 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
         default_elo=cfg.chess_default_elo,
         stockfish_path=cfg.stockfish_path,
     )
+    show_manager = ShowManager(bridge)
     try:
         await run_live_session(
             cfg,
@@ -150,8 +152,10 @@ async def _mode_session(cfg: VoiceConfig, greeting: str | None) -> None:
             timer_manager=timers,
             pte_drill=pte_drill,
             chess_arbiter=chess_arbiter,
+            show_manager=show_manager,
         )
     finally:
+        show_manager.stop_show(turn_off_leds=False)
         chess_arbiter.close_engine()
 
 
@@ -225,6 +229,7 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
         default_elo=cfg.chess_default_elo,
         stockfish_path=cfg.stockfish_path,
     )
+    show_manager = ShowManager(bridge)
     detector = VadAsrWakeDetector(
         vad_model_path=cfg.vad_model_path,
         asr_model_dir=cfg.asr_model_dir,
@@ -249,6 +254,7 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
                     local_transcriber=detector.transcribe_samples,
                     pte_drill=pte_drill,
                     chess_arbiter=chess_arbiter,
+                    show_manager=show_manager,
                 )
             except KeyboardInterrupt:
                 break
@@ -256,6 +262,7 @@ async def _mode_vad_asr(cfg: VoiceConfig) -> None:
                 log.error('VAD-ASR voice loop error: %s', exc)
                 await asyncio.sleep(3.0)
     finally:
+        show_manager.stop_show(turn_off_leds=False)
         chess_arbiter.close_engine()
 
 
@@ -288,6 +295,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
         default_elo=cfg.chess_default_elo,
         stockfish_path=cfg.stockfish_path,
     )
+    show_manager = ShowManager(bridge)
     detector = KwsWakeDetector(
         model_dir=cfg.kws_model_dir,
         phrases=cfg.wake_words,
@@ -309,6 +317,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
                     timer_manager=timers,
                     pte_drill=pte_drill,
                     chess_arbiter=chess_arbiter,
+                    show_manager=show_manager,
                 )
             except KeyboardInterrupt:
                 break
@@ -316,6 +325,7 @@ async def _mode_kws(cfg: VoiceConfig) -> None:
                 log.error('KWS voice loop error: %s', exc)
                 await asyncio.sleep(3.0)
     finally:
+        show_manager.stop_show(turn_off_leds=False)
         chess_arbiter.close_engine()
 
 

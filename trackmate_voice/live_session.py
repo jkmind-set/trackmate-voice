@@ -22,6 +22,7 @@ from .chess_arbiter import ChessArbiterManager
 from .companion import TimerManager, fetch_news_rss, get_current_time
 from .config import VoiceConfig
 from .pte_drill import PteDrillManager
+from .shows import ShowManager
 
 log = logging.getLogger('trackmate-voice.live')
 
@@ -37,7 +38,7 @@ Guidelines:
 - You have tools to check your status/battery/room, list mapped rooms, drive to a room, stop immediately, localize yourself, look through your front camera, and end the conversation.
 - ALWAYS call stop_robot immediately if the user says "stop", "halt", "freeze", or "wait".
 - When asked to go somewhere, call list_rooms if you don't yet know the valid room ids, then call go_to_room with the matching room id and confirm briefly.
-- If go_to_room is blocked because TrackMate is charging, politely ask the user to unplug the charging cable first — never claim you are driving if blocked.
+- If go_to_room is blocked because TrackMate is charging or at high float voltage (>= 8.20V), politely ask the user to unplug the charging cable first (or if they confirm they already unplugged a full battery, call go_to_room with unplugged_confirmed=true) — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
 - When asked about the weather, call get_weather (pass the city if mentioned, or omit it to use your configured default location) and keep the reply brief and spoken-friendly.
 - When asked for the news or headlines, call get_news (optionally with a topic) and summarize the top 3 headlines briefly.
@@ -77,6 +78,13 @@ Chess Opponent Mode (TrackMate plays against John on the physical board via loca
 - Strength dial: on "play stronger" or "play weaker" (±100) or "set rating to ...", call adjust_chess_rating and announce the new rating.
 - Undo & desync: on "undo" / "take back" in opponent mode, call undo_chess_move without count so it reverts a full round (TrackMate + John) back to John's turn; pass single=true ONLY if John explicitly says "undo once". On "board is wrong" / "that piece isn't there", or whenever John questions why a move was rejected or asks where a piece is, NEVER invent chess rules or piece geometry from memory — ALWAYS call chess_status(query="desync") to check the actual board state and turn.
 - Hints & post-game review: call chess_hint ONLY when John explicitly asks for a hint (never offer unsolicited hints or eval commentary during play). After checkmate/resign/draw, if John says yes to a blunder review, call chess_review. On a draw offer ("I offer a draw"), call end_chess(action="draw") so Stockfish evaluates and accepts or declines.
+
+Light & Dance Show Mode (TrackMate's onboard RGB lights, buzzer, and LiDAR games):
+- TrackMate has built-in light shows: christmas, police, radar, fireworks, redlight (Red Light, Green Light), rainbow, disco, breathing, and morse.
+- When asked what shows or light tricks you can do, call list_shows.
+- When asked to run a show or light trick (e.g. "run radar show", "police show", "police lights", "Christmas show", "fireworks", "red light green light", "rainbow", "disco", "breathing lights", "Morse code"), ALWAYS call start_show immediately — NEVER confuse "police" / "police show" with calling emergency services, and NEVER confuse "radar show" with weather radar.
+- SAFETY RULE: Shows run lights-only by default (dance=false). Set dance=true ONLY when the user explicitly asks you to dance, spin, or move. Set unplugged_confirmed=true ONLY when the user explicitly confirms they unplugged the charging cable. If start_show says motion was locked because TrackMate is charging or voltage is high (>= 8.20V), clearly tell the user you are running lights-only for safety and why.
+- When asked to "stop the show" or "turn off your lights", call stop_show. (You still cannot control home room lights — only your own onboard RGB LEDs.)
 """
 
 
@@ -110,7 +118,11 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     'room': {
                         'type': 'STRING',
                         'description': 'Target room id or name returned by list_rooms.',
-                    }
+                    },
+                    'unplugged_confirmed': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true ONLY if the user explicitly confirms the charger cable is physically unplugged on a full battery.',
+                    },
                 },
                 'required': ['room'],
             },
@@ -436,6 +448,53 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
             behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
+        types_mod.FunctionDeclaration(
+            name='list_shows',
+            description='List all available TrackMate onboard RGB light shows and interactive LiDAR games.',
+            behavior='BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
+        types_mod.FunctionDeclaration(
+            name='start_show',
+            description='Start a TrackMate onboard RGB light show or interactive LiDAR game (christmas, police, radar, fireworks, redlight, rainbow, disco, breathing, morse). Runs lights-only by default for charger safety.',
+            behavior='BLOCKING',
+            parameters={
+                'type': 'OBJECT',
+                'properties': {
+                    'show': {
+                        'type': 'STRING',
+                        'description': 'Show name: christmas, police, radar, fireworks, redlight, rainbow, disco, breathing, or morse.',
+                    },
+                    'dance': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true ONLY if the user explicitly asks to dance, spin, or move. Default false (lights-only).',
+                    },
+                    'unplugged_confirmed': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true ONLY if the user explicitly confirms the charger cable is physically unplugged.',
+                    },
+                    'quiet': {
+                        'type': 'BOOLEAN',
+                        'description': 'Set true to mute the buzzer and run silent lights only.',
+                    },
+                    'duration': {
+                        'type': 'INTEGER',
+                        'description': 'Optional duration in seconds for timed shows (e.g. 15, 30, 45).',
+                    },
+                    'message': {
+                        'type': 'STRING',
+                        'description': 'Optional custom text to blink when show="morse" (default "SOS").',
+                    },
+                },
+                'required': ['show'],
+            },
+        ),
+        types_mod.FunctionDeclaration(
+            name='stop_show',
+            description='Stop any active TrackMate light/dance show and turn TrackMate onboard RGB LEDs off.',
+            behavior='NON_BLOCKING',
+            parameters={'type': 'OBJECT', 'properties': {}},
+        ),
     ]
 
 
@@ -449,6 +508,7 @@ class ToolDispatcher:
         timer_manager: TimerManager | None = None,
         pte_drill: PteDrillManager | None = None,
         chess_arbiter: ChessArbiterManager | None = None,
+        show_manager: ShowManager | None = None,
         repeat_audio_evaluator: Any | None = None,
         on_repeat_armed: Any | None = None,
         live_user_transcript_getter: Any | None = None,
@@ -458,6 +518,7 @@ class ToolDispatcher:
         self.timer_manager = timer_manager or TimerManager()
         self.pte_drill = pte_drill or PteDrillManager()
         self.chess_arbiter = chess_arbiter or ChessArbiterManager()
+        self.show_manager = show_manager or ShowManager(bridge)
         self._repeat_audio_evaluator = repeat_audio_evaluator
         self._on_repeat_armed = on_repeat_armed
         self._live_user_transcript_getter = live_user_transcript_getter
@@ -476,8 +537,11 @@ class ToolDispatcher:
             return await asyncio.to_thread(self.bridge.list_rooms)
         if name == 'go_to_room':
             room = str(args.get('room', ''))
-            return await asyncio.to_thread(self.bridge.go_to_room, room)
+            unplugged = bool(args.get('unplugged_confirmed', False))
+            return await asyncio.to_thread(self.bridge.go_to_room, room, unplugged_confirmed=unplugged)
         if name == 'stop_robot':
+            if self.show_manager.active_show:
+                await asyncio.to_thread(self.show_manager.stop_show, turn_off_leds=True)
             return await asyncio.to_thread(self.bridge.stop_robot)
         if name == 'find_me':
             return await asyncio.to_thread(self.bridge.find_me)
@@ -621,6 +685,20 @@ class ToolDispatcher:
                 str(args.get('resigned_by') or ''),
                 bool(args.get('confirmed', False)),
             )
+        if name == 'list_shows':
+            return self.show_manager.list_shows()
+        if name == 'start_show':
+            return await asyncio.to_thread(
+                self.show_manager.start_show,
+                str(args.get('show') or ''),
+                dance=bool(args.get('dance', False)),
+                unplugged_confirmed=bool(args.get('unplugged_confirmed', False)),
+                quiet=bool(args.get('quiet', False)),
+                duration=args.get('duration'),
+                message=str(args.get('message') or ''),
+            )
+        if name == 'stop_show':
+            return await asyncio.to_thread(self.show_manager.stop_show)
         return {'ok': False, 'error': f'Unknown tool: {name}'}
 
 
@@ -806,6 +884,7 @@ async def run_live_session(
     local_transcriber: Any | None = None,
     pte_drill: PteDrillManager | None = None,
     chess_arbiter: ChessArbiterManager | None = None,
+    show_manager: ShowManager | None = None,
 ) -> None:
     """Run a Gemini 4 Live voice session with seamless GoAway/1011 reconnect and state re-seed."""
     if not cfg.gemini_api_key:
@@ -873,6 +952,7 @@ async def run_live_session(
         timer_manager=timer_manager,
         pte_drill=pte_drill,
         chess_arbiter=chess_arbiter,
+        show_manager=show_manager,
         repeat_audio_evaluator=evaluate_repeat_local_audio,
         on_repeat_armed=set_repeat_armed,
         live_user_transcript_getter=get_live_user_transcript,

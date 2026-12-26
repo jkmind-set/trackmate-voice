@@ -350,7 +350,7 @@ class VoiceUnitTests(unittest.TestCase):
         )
         decls = live_cfg.tools[0].function_declarations
         by_name = {d.name: d for d in decls}
-        self.assertEqual(len(by_name), 28)
+        self.assertEqual(len(by_name), 31)
         for blocking_tool in (
             'get_status',
             'list_rooms',
@@ -376,6 +376,8 @@ class VoiceUnitTests(unittest.TestCase):
             'adjust_chess_rating',
             'chess_hint',
             'chess_review',
+            'list_shows',
+            'start_show',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
         self.assertEqual(by_name['evaluate_repeat_sentence'].parameters.get('required'), ['spoken_text'])
@@ -384,6 +386,7 @@ class VoiceUnitTests(unittest.TestCase):
             'stop_robot',
             'find_me',
             'end_conversation',
+            'stop_show',
         ):
             self.assertEqual(by_name[non_blocking_tool].behavior, 'NON_BLOCKING')
 
@@ -1520,6 +1523,106 @@ class VoiceUnitTests(unittest.TestCase):
 
         self.assertIn('Chess Opponent Mode', SYSTEM_INSTRUCTION)
         self.assertIn('DICTATE-THEN-WAIT PROTOCOL', SYSTEM_INSTRUCTION)
+
+    def test_voice_show_manager_safety_and_dispatcher(self):
+        from trackmate_voice.shows import ShowManager, resolve_show_name
+
+        # Alias resolution covers natural spoken requests
+        self.assertEqual(resolve_show_name('radar show'), 'radar')
+        self.assertEqual(resolve_show_name('police lights'), 'police')
+        self.assertEqual(resolve_show_name('Red Light, Green Light'), 'redlight')
+        self.assertEqual(resolve_show_name('fireworks'), 'fireworks')
+        self.assertEqual(resolve_show_name('Jingle Bells'), 'christmas')
+        self.assertIsNone(resolve_show_name('make coffee'))
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = None
+                self._rc = None
+                self.terminated = False
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self.terminated = True
+                self._rc = 0
+
+            def wait(self, timeout=None):
+                self._rc = 0
+                return 0
+
+            def kill(self):
+                self._rc = -9
+
+        class _FakeBridge:
+            def __init__(self, status):
+                self.status = status
+                self.stopped = False
+
+            def get_status(self):
+                return self.status
+
+            def stop_robot(self):
+                self.stopped = True
+                return {'ok': True}
+
+        launched_cmds: list[list[str]] = []
+        cleanup_cmds: list[list[str]] = []
+
+        def fake_popen(cmd, **_kwargs):
+            launched_cmds.append(list(cmd))
+            return _FakeProc()
+
+        def fake_run(cmd, **_kwargs):
+            cleanup_cmds.append(list(cmd))
+
+        # 1. Default show runs lights-only even without --lights-only spoken
+        bridge = _FakeBridge({'charging': False, 'battery_mv': 8271, 'battery_pct': 91, 'nav_state': 'idle'})
+        mgr = ShowManager(bridge, show_bin='/bin/true', popen_fn=fake_popen, run_fn=fake_run)
+        res = mgr.start_show('fireworks')
+        self.assertTrue(res['ok'])
+        self.assertFalse(res['dance'])
+        self.assertIn('--lights-only', launched_cmds[-1])
+        self.assertNotIn('--dance', launched_cmds[-1])
+
+        # 2. High-voltage float (8271 mV) blocks dance unless unplugged_confirmed=True
+        res_float = mgr.start_show('fireworks', dance=True, unplugged_confirmed=False)
+        self.assertTrue(res_float['ok'])
+        self.assertFalse(res_float['dance'])
+        self.assertIn('8.27V', res_float['motion_note'])
+        self.assertIn('--lights-only', launched_cmds[-1])
+
+        # 3. Confirmed unplugged at 8271 mV allows dance
+        res_ok = mgr.start_show('fireworks', dance=True, unplugged_confirmed=True)
+        self.assertTrue(res_ok['ok'])
+        self.assertTrue(res_ok['dance'])
+        self.assertIn('--dance', launched_cmds[-1])
+        self.assertIn('--unplugged', launched_cmds[-1])
+
+        # 4. charging=True ALWAYS blocks dance even if unplugged_confirmed=True
+        bridge.status = {'charging': True, 'battery_mv': 8350, 'battery_pct': 97, 'nav_state': 'idle'}
+        res_chg = mgr.start_show('christmas', dance=True, unplugged_confirmed=True)
+        self.assertTrue(res_chg['ok'])
+        self.assertFalse(res_chg['dance'])
+        self.assertIn('--lights-only', launched_cmds[-1])
+
+        # 5. ToolDispatcher routes list_shows, start_show, stop_show, and stop_robot stops active show
+        dispatcher = ToolDispatcher(bridge, show_manager=mgr)
+        listed = asyncio.run(dispatcher.execute('list_shows', {}))
+        self.assertTrue(listed['ok'])
+        self.assertIn('radar', [s['id'] for s in listed['shows']])
+
+        started = asyncio.run(dispatcher.execute('start_show', {'show': 'radar show'}))
+        self.assertTrue(started['ok'])
+        self.assertEqual(started['show'], 'radar')
+
+        stop_res = asyncio.run(dispatcher.execute('stop_robot', {}))
+        self.assertTrue(stop_res['ok'])
+        self.assertTrue(bridge.stopped)
+        self.assertTrue(any(c[-1] == 'off' for c in cleanup_cmds))
+
+        self.assertIn('Light & Dance Show Mode', SYSTEM_INSTRUCTION)
 
 
 if __name__ == '__main__':
