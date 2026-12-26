@@ -378,6 +378,7 @@ class VoiceUnitTests(unittest.TestCase):
             'chess_review',
             'list_shows',
             'start_show',
+            'stop_show',
         ):
             self.assertEqual(by_name[blocking_tool].behavior, 'BLOCKING')
         self.assertEqual(by_name['evaluate_repeat_sentence'].parameters.get('required'), ['spoken_text'])
@@ -386,7 +387,6 @@ class VoiceUnitTests(unittest.TestCase):
             'stop_robot',
             'find_me',
             'end_conversation',
-            'stop_show',
         ):
             self.assertEqual(by_name[non_blocking_tool].behavior, 'NON_BLOCKING')
 
@@ -1577,12 +1577,13 @@ class VoiceUnitTests(unittest.TestCase):
         def fake_run(cmd, **_kwargs):
             cleanup_cmds.append(list(cmd))
 
-        # 1. Default show runs lights-only even without --lights-only spoken
+        # 1. Default show runs lights-only even without --lights-only spoken (quiet motion_note)
         bridge = _FakeBridge({'charging': False, 'battery_mv': 8271, 'battery_pct': 91, 'nav_state': 'idle'})
         mgr = ShowManager(bridge, show_bin='/bin/true', popen_fn=fake_popen, run_fn=fake_run)
         res = mgr.start_show('fireworks')
         self.assertTrue(res['ok'])
         self.assertFalse(res['dance'])
+        self.assertEqual(res['motion_note'], '')
         self.assertIn('--lights-only', launched_cmds[-1])
         self.assertNotIn('--dance', launched_cmds[-1])
 
@@ -1620,7 +1621,26 @@ class VoiceUnitTests(unittest.TestCase):
         stop_res = asyncio.run(dispatcher.execute('stop_robot', {}))
         self.assertTrue(stop_res['ok'])
         self.assertTrue(bridge.stopped)
+        # Clean SIGTERM exit skips redundant `trackmate-show off` spawn
+        self.assertEqual(cleanup_cmds, [])
+
+        # Calling stop_show with no active show still runs fallback `off` to clear stray LEDs
+        off_res = asyncio.run(dispatcher.execute('stop_show', {}))
+        self.assertTrue(off_res['ok'])
         self.assertTrue(any(c[-1] == 'off' for c in cleanup_cmds))
+
+        # News RSS offset pagination
+        rss_xml = (
+            b'<rss><channel>'
+            b'<item><title>Story 1</title></item>'
+            b'<item><title>Story 2</title></item>'
+            b'<item><title>Story 3</title></item>'
+            b'<item><title>Story 4</title></item>'
+            b'<item><title>Story 5</title></item>'
+            b'</channel></rss>'
+        )
+        page2 = parse_rss_headlines(rss_xml, max_items=2, offset=3)
+        self.assertEqual([h['title'] for h in page2], ['Story 4', 'Story 5'])
 
         self.assertIn('Light & Dance Show Mode', SYSTEM_INSTRUCTION)
 

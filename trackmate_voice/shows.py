@@ -145,12 +145,14 @@ class ShowManager:
                 self._active_show = None
             return self._active_show
 
-    def _terminate_active_locked(self) -> bool:
+    def _terminate_active_locked(self) -> tuple[bool, bool]:
+        """Terminate active show process. Returns (was_running, exited_cleanly)."""
         proc = self._proc
         self._proc = None
         self._active_show = None
         if proc is None or proc.poll() is not None:
-            return False
+            return False, False
+        exited_cleanly = False
         try:
             pid = getattr(proc, 'pid', None)
             if pid and hasattr(os, 'killpg'):
@@ -162,19 +164,23 @@ class ShowManager:
                     proc.terminate()
             else:
                 proc.terminate()
-            proc.wait(timeout=3.0)
+            rc = proc.wait(timeout=3.0)
+            exited_cleanly = rc in (0, -signal.SIGTERM, 143, None)
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
-        return True
+        return True, exited_cleanly
 
     def stop_show(self, *, turn_off_leds: bool = True) -> dict[str, Any]:
         with self._lock:
-            was_running = self._terminate_active_locked()
+            was_running, exited_cleanly = self._terminate_active_locked()
 
-        if turn_off_leds and os.path.exists(self.show_bin):
+        # show_runner.py turns LEDs off automatically on SIGTERM; only spawn the
+        # slower fallback `trackmate-show off` when no show was running (stray LEDs)
+        # or if the runner did not exit cleanly.
+        if turn_off_leds and (not was_running or not exited_cleanly) and os.path.exists(self.show_bin):
             try:
                 self._run(
                     [self.show_bin, 'off'],
@@ -189,7 +195,7 @@ class ShowManager:
         return {
             'ok': True,
             'was_running': was_running,
-            'message': 'Stopped the show and turned TrackMate lights off.' if was_running else 'TrackMate lights are off.',
+            'message': 'Stopped the show and turned lights off.' if was_running else 'Lights are off.',
         }
 
     def start_show(
@@ -221,7 +227,7 @@ class ShowManager:
 
         spec = _SHOW_BY_ID[canonical]
         allow_dance = False
-        motion_note = 'Running lights-only (safe default).'
+        motion_note = ''
 
         if dance and spec['supports_dance']:
             status = self.bridge.get_status() if self.bridge is not None else None
@@ -305,5 +311,5 @@ class ShowManager:
             'dance': allow_dance,
             'quiet': bool(quiet),
             'motion_note': motion_note,
-            'message': f'Started {spec["name"]} show! {motion_note}',
+            'message': f'Started {spec["name"]}!' + (f' {motion_note}' if motion_note else ''),
         }

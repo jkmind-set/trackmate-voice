@@ -33,10 +33,10 @@ def get_current_time() -> dict[str, Any]:
     }
 
 
-def parse_rss_headlines(xml_bytes: bytes, max_items: int = 5) -> list[dict[str, str]]:
-    """Parse titles & publish times from an RSS 2.0 XML document."""
+def parse_rss_headlines(xml_bytes: bytes, max_items: int = 5, offset: int = 0) -> list[dict[str, str]]:
+    """Parse titles & publish times from an RSS 2.0 XML document with optional offset."""
     root = ET.fromstring(xml_bytes)
-    items: list[dict[str, str]] = []
+    all_items: list[dict[str, str]] = []
     for item in root.findall('.//item'):
         title_el = item.find('title')
         if title_el is None or not (title_el.text or '').strip():
@@ -46,10 +46,9 @@ def parse_rss_headlines(xml_bytes: bytes, max_items: int = 5) -> list[dict[str, 
         source = (source_el.text or '').strip() if source_el is not None else ''
         pub_el = item.find('pubDate')
         published = (pub_el.text or '').strip() if pub_el is not None else ''
-        items.append({'title': title, 'source': source, 'published': published})
-        if len(items) >= max_items:
-            break
-    return items
+        all_items.append({'title': title, 'source': source, 'published': published})
+    start = max(0, int(offset or 0))
+    return all_items[start : start + max_items]
 
 
 def fetch_news_rss(
@@ -57,9 +56,11 @@ def fetch_news_rss(
     max_items: int = 5,
     default_location: str = '',
     timeout_sec: float = 5.0,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Fetch live news headlines from free public Google News RSS (no API key)."""
     max_items = max(1, min(8, int(max_items or 5)))
+    offset = max(0, min(30, int(offset or 0)))
     clean_topic = ' '.join(topic.strip().split())
 
     if clean_topic:
@@ -86,10 +87,10 @@ def fetch_news_rss(
             if resp.status != 200:
                 return {'ok': False, 'error': f'News feed HTTP {resp.status}'}
             xml_bytes = resp.read()
-        headlines = parse_rss_headlines(xml_bytes, max_items=max_items)
+        headlines = parse_rss_headlines(xml_bytes, max_items=max_items, offset=offset)
         if not headlines:
-            return {'ok': False, 'error': f'No headlines found for "{label}"'}
-        return {'ok': True, 'topic': label, 'headlines': headlines}
+            return {'ok': False, 'error': f'No more headlines found for "{label}" (offset {offset})'}
+        return {'ok': True, 'topic': label, 'offset': offset, 'headlines': headlines}
     except Exception as exc:
         return {'ok': False, 'error': f'News lookup failed: {exc}'}
 

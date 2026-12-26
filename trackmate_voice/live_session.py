@@ -41,7 +41,7 @@ Guidelines:
 - If go_to_room is blocked because TrackMate is charging or at high float voltage (>= 8.20V), politely ask the user to unplug the charging cable first (or if they confirm they already unplugged a full battery, call go_to_room with unplugged_confirmed=true) — never claim you are driving if blocked.
 - When asked "what do you see?" or anything visual, call look_around first to capture a fresh camera frame, then describe what you see.
 - When asked about the weather, call get_weather (pass the city if mentioned, or omit it to use your configured default location) and keep the reply brief and spoken-friendly.
-- When asked for the news or headlines, call get_news (optionally with a topic) and summarize the top 3 headlines briefly.
+- When asked for the news or headlines, call get_news (optionally with a topic) and summarize the top 3 headlines briefly. If asked for "next news" or "more headlines", call get_news again with offset=3 (or higher) to fetch the next batch rather than repeating earlier stories.
 - When asked for the time or date, call get_time.
 - When asked to set, check, or cancel a timer, call set_timer (convert minutes/hours to seconds), list_timers, or cancel_timer and confirm clearly.
 - Never invent battery numbers, time, weather, news, or room names — call the matching tool first.
@@ -83,8 +83,8 @@ Light & Dance Show Mode (TrackMate's onboard RGB lights, buzzer, and LiDAR games
 - TrackMate has built-in light shows: christmas, police, radar, fireworks, redlight (Red Light, Green Light), rainbow, disco, breathing, and morse.
 - When asked what shows or light tricks you can do, call list_shows.
 - When asked to run a show or light trick (e.g. "run radar show", "police show", "police lights", "Christmas show", "fireworks", "red light green light", "rainbow", "disco", "breathing lights", "Morse code"), ALWAYS call start_show immediately — NEVER confuse "police" / "police show" with calling emergency services, and NEVER confuse "radar show" with weather radar.
-- SAFETY RULE: Shows run lights-only by default (dance=false). Set dance=true ONLY when the user explicitly asks you to dance, spin, or move. Set unplugged_confirmed=true ONLY when the user explicitly confirms they unplugged the charging cable. If start_show says motion was locked because TrackMate is charging or voltage is high (>= 8.20V), clearly tell the user you are running lights-only for safety and why.
-- When asked to "stop the show" or "turn off your lights", call stop_show. (You still cannot control home room lights — only your own onboard RGB LEDs.)
+- SAFETY RULE: Shows run lights-only by default (dance=false). Set dance=true ONLY when the user explicitly asks you to dance, spin, or move. Set unplugged_confirmed=true ONLY when the user explicitly confirms they unplugged the charging cable. Only mention lights-only safety lock if motion_note is non-empty (meaning dance was requested and blocked); otherwise confirm briefly (e.g. "Police lights on!").
+- When asked to "stop the show" or "turn off your lights", call stop_show and confirm briefly (e.g. "Lights off."). (You still cannot control home room lights — only your own onboard RGB LEDs.)
 """
 
 
@@ -161,7 +161,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         ),
         types_mod.FunctionDeclaration(
             name='get_news',
-            description='Fetch top live news headlines from free public RSS feeds.',
+            description='Fetch live news headlines from free public RSS feeds, with optional offset for next/more headlines.',
             behavior='BLOCKING',
             parameters={
                 'type': 'OBJECT',
@@ -169,7 +169,11 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
                     'topic': {
                         'type': 'STRING',
                         'description': 'Optional topic or region (e.g. "Singapore", "world", "tech", "sports"). Omit for general headlines.',
-                    }
+                    },
+                    'offset': {
+                        'type': 'INTEGER',
+                        'description': 'Number of headlines to skip for pagination (e.g. 3 or 6 when asked for the next or more news). Default 0.',
+                    },
                 },
             },
         ),
@@ -492,7 +496,7 @@ def build_tool_declarations(types_mod: Any) -> list[Any]:
         types_mod.FunctionDeclaration(
             name='stop_show',
             description='Stop any active TrackMate light/dance show and turn TrackMate onboard RGB LEDs off.',
-            behavior='NON_BLOCKING',
+            behavior='BLOCKING',
             parameters={'type': 'OBJECT', 'properties': {}},
         ),
     ]
@@ -550,11 +554,17 @@ class ToolDispatcher:
             return await asyncio.to_thread(fetch_weather_open_meteo, loc)
         if name == 'get_news':
             topic = str(args.get('topic') or '').strip()
+            try:
+                offset = int(args.get('offset') or 0)
+            except (TypeError, ValueError):
+                offset = 0
             return await asyncio.to_thread(
                 fetch_news_rss,
                 topic,
                 5,
                 self.default_location,
+                5.0,
+                offset,
             )
         if name == 'get_time':
             return get_current_time()
