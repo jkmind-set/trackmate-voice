@@ -28,15 +28,20 @@ class TrackMateBridge:
         self.camera_snapshot_url = camera_snapshot_url
         self.timeout_sec = timeout_sec
 
-    def _request_json(self, method: str, path: str) -> dict[str, Any]:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         url = f'{self.bridge_url}{path}'
         headers = {'Accept': 'application/json'}
+        if self.api_token:
+            headers['Authorization'] = f'Bearer {self.api_token}'
         data = None
         if method == 'POST':
             headers['Content-Type'] = 'application/json'
-            data = b'{}'
-            if self.api_token:
-                headers['Authorization'] = f'Bearer {self.api_token}'
+            data = json.dumps(payload if payload is not None else {}).encode('utf-8')
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _DIRECT_OPENER.open(req, timeout=self.timeout_sec) as resp:
@@ -135,6 +140,38 @@ class TrackMateBridge:
     def find_me(self) -> dict[str, Any]:
         return self._request_json('POST', '/api/localize')
 
+    def get_recent_memory(self, limit: int = 25) -> dict[str, Any]:
+        lim = max(1, min(200, int(limit)))
+        return self._request_json('GET', f'/api/memory/recent?limit={lim}')
+
+    def post_memory_note(
+        self,
+        text: str,
+        *,
+        event_type: str = 'note',
+        room: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {'text': str(text).strip(), 'type': event_type}
+        if room:
+            body['room'] = room
+        if isinstance(detail, dict) and detail:
+            body['detail'] = detail
+        return self._request_json('POST', '/api/memory/note', payload=body)
+
+    def get_memory_digest(self, *, limit: int = 25, max_chars: int = 300) -> str:
+        """Fetch recent memory events and format a brief digest; fail silently if bridge down."""
+        try:
+            resp = self.get_recent_memory(limit=limit)
+            if not isinstance(resp, dict) or not resp.get('ok'):
+                return ''
+            events = resp.get('events')
+            if not isinstance(events, list) or not events:
+                return ''
+            return format_memory_digest(events, max_chars=max_chars)
+        except Exception:
+            return ''
+
     def capture_camera_jpeg(self) -> tuple[bytes | None, str]:
         """Fetch a single raw JPEG frame from TrackMate's Aurora 930 web_video_server."""
         req = urllib.request.Request(self.camera_snapshot_url, method='GET')
@@ -148,6 +185,74 @@ class TrackMateBridge:
                 return data, 'ok'
         except Exception as exc:
             return None, f'Camera snapshot failed: {exc}'
+
+
+def format_memory_digest(events: list[dict[str, Any]], *, max_chars: int = 300) -> str:
+    """Summarize recent bridge memory events into a <=300-char context digest.
+
+    Extracts last room, last failure (if any), and battery trend from newest-first events.
+    """
+    if not events or max_chars <= 0:
+        return ''
+
+    last_room: str | None = None
+    last_failure: str | None = None
+    batt_readings: list[int] = []
+    charging_state: str | None = None
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = str(ev.get('type') or '')
+        room = ev.get('room')
+        if last_room is None and isinstance(room, str) and room.strip():
+            last_room = room.strip().replace('_', ' ').title()
+        if last_failure is None and ev_type == 'nav_failure':
+            det = ev.get('detail') if isinstance(ev.get('detail'), dict) else {}
+            reason = str(det.get('reason') or 'nav_failure').replace('_', ' ')
+            g_room = det.get('goal_room') or room
+            outcome = det.get('outcome')
+            if g_room:
+                last_failure = f'{reason} toward {str(g_room).replace("_", " ").title()}'
+            else:
+                last_failure = reason
+            if outcome:
+                last_failure += f' ({outcome})'
+        if charging_state is None and ev_type in ('charging_start', 'charging_stop'):
+            charging_state = 'charging' if ev_type == 'charging_start' else 'unplugged'
+        bmv = ev.get('battery_mv')
+        if isinstance(bmv, (int, float)) and bmv > 0:
+            batt_readings.append(int(bmv))
+
+    parts: list[str] = []
+    if last_room:
+        parts.append(f'Last room: {last_room}')
+    if last_failure:
+        parts.append(f'Last failure: {last_failure}')
+    else:
+        parts.append('Last failure: none')
+    if batt_readings:
+        newest = batt_readings[0]
+        oldest = batt_readings[-1]
+        delta = newest - oldest
+        if delta >= 60:
+            trend = 'rising'
+        elif delta <= -60:
+            trend = 'dropping'
+        else:
+            trend = 'steady'
+        batt_str = f'Battery: {newest / 1000.0:.2f}V ({trend}'
+        if charging_state == 'charging':
+            batt_str += ', charging'
+        batt_str += ')'
+        parts.append(batt_str)
+
+    digest = '; '.join(parts)
+    if len(digest) > max_chars:
+        if max_chars <= 3:
+            return digest[:max_chars]
+        return digest[: max_chars - 3].rstrip(' ;,') + '...'
+    return digest
 
 
 _WMO_CODES = {

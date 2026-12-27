@@ -802,6 +802,7 @@ def build_live_config(
     types_mod: Any,
     resumption_handle: str | None = None,
     active_state_context: str = '',
+    memory_digest: str = '',
 ) -> Any:
     """Build Gemini 4 Live LiveConnectConfig with English language pinning, tools, and session resumption."""
     system_text = SYSTEM_INSTRUCTION
@@ -809,6 +810,10 @@ def build_live_config(
         system_text += (
             f'\n- Default location for local weather/time questions: {cfg.default_location}.\n'
         )
+    if memory_digest:
+        digest_clean = str(memory_digest).strip()[:300]
+        if digest_clean:
+            system_text += f'\nRECENT MEMORY DIGEST: {digest_clean}\n'
     if active_state_context:
         system_text += (
             '\nACTIVE LOCAL STATE (preserved in TrackMate memory across connection refresh — '
@@ -980,11 +985,16 @@ async def run_live_session(
 
         while True:
             state_ctx = build_active_state_context(chess_arbiter, pte_drill)
+            try:
+                memory_digest = bridge.get_memory_digest(max_chars=300)
+            except Exception:
+                memory_digest = ''
             live_config = build_live_config(
                 cfg,
                 types,
                 resumption_handle=resumption_handle,
                 active_state_context=state_ctx,
+                memory_digest=memory_digest,
             )
             stop_event = asyncio.Event()
             last_activity = time.monotonic()

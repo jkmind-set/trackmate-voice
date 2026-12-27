@@ -1644,6 +1644,66 @@ class VoiceUnitTests(unittest.TestCase):
 
         self.assertIn('Light & Dance Show Mode', SYSTEM_INSTRUCTION)
 
+    def test_memory_digest_formatting_cap_and_silent_failure(self):
+        import types
+        from trackmate_voice.bridge import TrackMateBridge, format_memory_digest
+
+        # 1. Normal events: last room, last failure, battery trend (rising + charging)
+        events = [
+            {'type': 'charging_start', 'room': 'study', 'battery_mv': 7950, 'detail': {'source': 'fast_jump'}},
+            {
+                'type': 'nav_failure',
+                'room': 'study',
+                'battery_mv': 7820,
+                'detail': {'reason': 'obstacle_halt', 'goal_room': 'study', 'outcome': 'stopped'},
+            },
+            {'type': 'room_arrival', 'room': 'hall', 'battery_mv': 7760, 'detail': {}},
+        ]
+        digest = format_memory_digest(events, max_chars=300)
+        self.assertIn('Last room: Study', digest)
+        self.assertIn('Last failure: obstacle halt toward Study (stopped)', digest)
+        self.assertIn('Battery: 7.95V (rising, charging)', digest)
+        self.assertLessEqual(len(digest), 300)
+
+        # 2. Hard 300-char cap enforced on verbose events
+        long_events = [
+            {
+                'type': 'nav_failure',
+                'room': 'study_' + ('x' * 120),
+                'battery_mv': 7700,
+                'detail': {'reason': 'plan_failure_' + ('y' * 200), 'goal_room': 'study', 'outcome': 'stopped'},
+            },
+        ]
+        capped = format_memory_digest(long_events, max_chars=300)
+        self.assertLessEqual(len(capped), 300)
+        self.assertTrue(capped.endswith('...'))
+
+        # 3. Bridge down -> get_memory_digest fails silently returning ''
+        down_bridge = TrackMateBridge(bridge_url='http://127.0.0.1:1', timeout_sec=0.1)
+        self.assertEqual(down_bridge.get_memory_digest(), '')
+
+        # 4. Injected into build_live_config system_instruction
+        cfg = VoiceConfig(gemini_api_key='test-key')
+        fake_types = types.SimpleNamespace(
+            Tool=lambda **kw: kw,
+            FunctionDeclaration=lambda **kw: kw,
+            Schema=lambda **kw: kw,
+            Type=types.SimpleNamespace(OBJECT='OBJECT', STRING='STRING', INTEGER='INTEGER', BOOLEAN='BOOLEAN'),
+            GoogleSearch=lambda: 'gs',
+            VoiceConfig=lambda **kw: kw,
+            PrebuiltVoiceConfig=lambda **kw: kw,
+            SpeechConfig=lambda **kw: kw,
+            Modality=types.SimpleNamespace(AUDIO='AUDIO'),
+            Content=lambda **kw: kw,
+            Part=lambda **kw: kw,
+            AudioTranscriptionConfig=lambda **kw: kw,
+            LiveConnectConfig=lambda **kw: kw,
+        )
+        live_cfg = build_live_config(cfg, fake_types, memory_digest=digest)
+        sys_text = live_cfg['system_instruction']['parts'][0]['text']
+        self.assertIn('RECENT MEMORY DIGEST:', sys_text)
+        self.assertIn('Last room: Study', sys_text)
+
 
 if __name__ == '__main__':
     unittest.main()
