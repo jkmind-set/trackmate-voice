@@ -50,6 +50,7 @@ class _FakeServerState:
     def __init__(self, charging: bool = False) -> None:
         self.charging = charging
         self.last_post_path = ''
+        self.post_paths: list[str] = []
         self.last_auth = ''
 
 
@@ -101,7 +102,9 @@ def _start_fake_trackmate(state: _FakeServerState):
             self._send_json(404, {'ok': False})
 
         def do_POST(self):
-            state.last_post_path = self.path
+            state.post_paths.append(self.path)
+            if self.path != '/api/memory/note':
+                state.last_post_path = self.path
             state.last_auth = self.headers.get('Authorization', '')
             if state.last_auth != 'Bearer demo-token':
                 self._send_json(401, {'ok': False, 'error': 'Unauthorized'})
@@ -1705,6 +1708,7 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('Last room: Study', sys_text)
 
     def test_birthday_show_bridge_routing_config_env_and_memory_notes(self):
+        import os
         from trackmate_voice.shows import ShowManager, resolve_show_name
 
         # 1. Birthday show & public-domain tune aliases resolve cleanly
