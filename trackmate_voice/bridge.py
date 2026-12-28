@@ -140,6 +140,26 @@ class TrackMateBridge:
     def find_me(self) -> dict[str, Any]:
         return self._request_json('POST', '/api/localize')
 
+    def list_shows(self) -> dict[str, Any]:
+        return self._request_json('GET', '/api/show/list')
+
+    def start_show(
+        self,
+        name: str,
+        *,
+        dance: bool = False,
+        tune: bool | None = None,
+        unplugged_confirmed: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {'name': str(name).strip().lower(), 'dance': bool(dance)}
+        if tune is not None:
+            body['tune'] = bool(tune)
+        qs = '?unplugged=true' if unplugged_confirmed else ''
+        return self._request_json('POST', f'/api/show/start{qs}', payload=body)
+
+    def stop_show(self) -> dict[str, Any]:
+        return self._request_json('POST', '/api/show/stop')
+
     def get_recent_memory(self, limit: int = 25) -> dict[str, Any]:
         lim = max(1, min(200, int(limit)))
         return self._request_json('GET', f'/api/memory/recent?limit={lim}')

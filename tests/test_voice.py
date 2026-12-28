@@ -1704,6 +1704,71 @@ class VoiceUnitTests(unittest.TestCase):
         self.assertIn('RECENT MEMORY DIGEST:', sys_text)
         self.assertIn('Last room: Study', sys_text)
 
+    def test_birthday_show_bridge_routing_config_env_and_memory_notes(self):
+        from trackmate_voice.shows import ShowManager, resolve_show_name
+
+        # 1. Birthday show & public-domain tune aliases resolve cleanly
+        self.assertEqual(resolve_show_name('Happy Birthday'), 'birthday')
+        self.assertEqual(resolve_show_name('birthday show'), 'birthday')
+        self.assertEqual(resolve_show_name('ode to joy'), 'disco')
+        self.assertEqual(resolve_show_name('twinkle twinkle'), 'rainbow')
+
+        # 2. Bridge-first ShowManager routes start_show / stop_show through bridge API
+        class _BridgeWithShows:
+            def __init__(self):
+                self.started = []
+                self.stopped = 0
+                self.notes = []
+
+            def start_show(self, name, *, dance=False, tune=None, unplugged_confirmed=False):
+                self.started.append((name, dance, tune, unplugged_confirmed))
+                return {'ok': True, 'dance': dance, 'message': f'Started {name}'}
+
+            def stop_show(self):
+                self.stopped += 1
+                return {'ok': True, 'stopped': True}
+
+            def go_to_room(self, room, *, unplugged_confirmed=False):
+                return {'ok': True, 'room': room}
+
+            def stop_robot(self):
+                return {'ok': True}
+
+            def post_memory_note(self, text, *, event_type='note', room=None, detail=None):
+                self.notes.append((event_type, text, room))
+                return {'ok': True}
+
+        b = _BridgeWithShows()
+        mgr = ShowManager(b, prefer_bridge=True)
+        res = mgr.start_show('happy birthday', dance=False, quiet=False)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['show'], 'birthday')
+        self.assertEqual(b.started, [('birthday', False, True, False)])
+
+        sres = mgr.stop_show()
+        self.assertTrue(sres['ok'])
+        self.assertEqual(b.stopped, 1)
+
+        # 3. ToolDispatcher logs voice_command notes on go_to_room & stop_robot
+        disp = ToolDispatcher(b, show_manager=mgr)
+        asyncio.run(disp.execute('go_to_room', {'room': 'study'}))
+        asyncio.run(disp.execute('stop_robot', {}))
+        self.assertEqual(b.notes[0][0], 'voice_command')
+        self.assertEqual(b.notes[0][2], 'study')
+        self.assertEqual(b.notes[1][0], 'voice_command')
+
+        # 4. VoiceConfig.from_env handles blank numeric env vars without crashing
+        old_vol = os.environ.get('TRACKMATE_SPEAKER_VOLUME')
+        try:
+            os.environ['TRACKMATE_SPEAKER_VOLUME'] = ''
+            cfg = VoiceConfig.from_env()
+            self.assertEqual(cfg.speaker_volume_pct, 80)
+        finally:
+            if old_vol is None:
+                os.environ.pop('TRACKMATE_SPEAKER_VOLUME', None)
+            else:
+                os.environ['TRACKMATE_SPEAKER_VOLUME'] = old_vol
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -82,7 +82,7 @@ Chess Opponent Mode (TrackMate plays against John on the physical board via loca
 Light & Dance Show Mode (TrackMate's onboard RGB lights, buzzer, and LiDAR games):
 - TrackMate has built-in light shows: christmas, police, radar, fireworks, redlight (Red Light, Green Light), rainbow, disco, breathing, and morse.
 - When asked what shows or light tricks you can do, call list_shows.
-- When asked to run a show or light trick (e.g. "run radar show", "police show", "police lights", "Christmas show", "fireworks", "red light green light", "rainbow", "disco", "breathing lights", "Morse code"), ALWAYS call start_show immediately — NEVER confuse "police" / "police show" with calling emergency services, and NEVER confuse "radar show" with weather radar.
+- When asked to run a show or light trick (e.g. "run radar show", "police show", "police lights", "Christmas show", "Birthday show", "Happy Birthday", "fireworks", "red light green light", "rainbow", "disco", "breathing lights", "Morse code"), ALWAYS call start_show immediately — NEVER confuse "police" / "police show" with calling emergency services, and NEVER confuse "radar show" with weather radar.
 - SAFETY RULE: Shows run lights-only by default (dance=false). Set dance=true ONLY when the user explicitly asks you to dance, spin, or move. Set unplugged_confirmed=true ONLY when the user explicitly confirms they unplugged the charging cable. Only mention lights-only safety lock if motion_note is non-empty (meaning dance was requested and blocked); otherwise confirm briefly (e.g. "Police lights on!").
 - When asked to "stop the show" or "turn off your lights", call stop_show and confirm briefly (e.g. "Lights off."). (You still cannot control home room lights — only your own onboard RGB LEDs.)
 """
@@ -528,6 +528,22 @@ class ToolDispatcher:
         self._live_user_transcript_getter = live_user_transcript_getter
         self.end_requested = False
 
+    def _log_memory_note_best_effort(
+        self,
+        text: str,
+        *,
+        event_type: str = 'voice_command',
+        room: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        """Fire-and-forget bridge memory note; never raises or slows tool replies."""
+        if not text or not hasattr(self.bridge, 'post_memory_note'):
+            return
+        try:
+            self.bridge.post_memory_note(text, event_type=event_type, room=room, detail=detail)
+        except Exception:
+            pass
+
     async def execute(
         self,
         name: str,
@@ -542,13 +558,38 @@ class ToolDispatcher:
         if name == 'go_to_room':
             room = str(args.get('room', ''))
             unplugged = bool(args.get('unplugged_confirmed', False))
-            return await asyncio.to_thread(self.bridge.go_to_room, room, unplugged_confirmed=unplugged)
+            res = await asyncio.to_thread(self.bridge.go_to_room, room, unplugged_confirmed=unplugged)
+            if isinstance(res, dict) and res.get('ok'):
+                await asyncio.to_thread(
+                    self._log_memory_note_best_effort,
+                    f'voice go_to_room {room}',
+                    event_type='voice_command',
+                    room=room,
+                    detail={'tool': 'go_to_room'},
+                )
+            return res
         if name == 'stop_robot':
             if self.show_manager.active_show:
                 await asyncio.to_thread(self.show_manager.stop_show, turn_off_leds=True)
-            return await asyncio.to_thread(self.bridge.stop_robot)
+            res = await asyncio.to_thread(self.bridge.stop_robot)
+            if isinstance(res, dict) and res.get('ok'):
+                await asyncio.to_thread(
+                    self._log_memory_note_best_effort,
+                    'voice stop_robot',
+                    event_type='voice_command',
+                    detail={'tool': 'stop_robot'},
+                )
+            return res
         if name == 'find_me':
-            return await asyncio.to_thread(self.bridge.find_me)
+            res = await asyncio.to_thread(self.bridge.find_me)
+            if isinstance(res, dict) and res.get('ok'):
+                await asyncio.to_thread(
+                    self._log_memory_note_best_effort,
+                    'voice find_me',
+                    event_type='voice_command',
+                    detail={'tool': 'find_me'},
+                )
+            return res
         if name == 'get_weather':
             loc = str(args.get('location') or '').strip() or self.default_location
             return await asyncio.to_thread(fetch_weather_open_meteo, loc)
@@ -666,10 +707,19 @@ class ToolDispatcher:
                 str(args.get('human_name') or 'John'),
             )
         if name == 'make_chess_move':
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 self.chess_arbiter.make_move,
                 str(args.get('move') or ''),
             )
+            if isinstance(res, dict) and res.get('game_over'):
+                summary = str(res.get('result') or res.get('announcement') or 'chess game over')[:200]
+                await asyncio.to_thread(
+                    self._log_memory_note_best_effort,
+                    f'chess_result: {summary}',
+                    event_type='chess_result',
+                    detail={'result': res.get('result'), 'reason': res.get('reason')},
+                )
+            return res
         if name == 'confirm_chess_move':
             return self.chess_arbiter.confirm_engine_move(str(args.get('action') or 'done'))
         if name == 'adjust_chess_rating':
@@ -689,12 +739,21 @@ class ToolDispatcher:
         if name == 'chess_status':
             return self.chess_arbiter.get_status(str(args.get('query') or 'summary'))
         if name == 'end_chess':
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 self.chess_arbiter.end_game,
                 str(args.get('action') or 'stop'),
                 str(args.get('resigned_by') or ''),
                 bool(args.get('confirmed', False)),
             )
+            if isinstance(res, dict) and res.get('ok') and res.get('result'):
+                summary = str(res.get('result') or res.get('announcement') or 'chess ended')[:200]
+                await asyncio.to_thread(
+                    self._log_memory_note_best_effort,
+                    f'chess_result: {summary}',
+                    event_type='chess_result',
+                    detail={'result': res.get('result'), 'action': args.get('action')},
+                )
+            return res
         if name == 'list_shows':
             return self.show_manager.list_shows()
         if name == 'start_show':

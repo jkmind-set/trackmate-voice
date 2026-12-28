@@ -10,6 +10,26 @@ import os
 from dataclasses import dataclass
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def _read_secret(env_var: str, file_env_var: str, default_path: str) -> str:
     direct = os.environ.get(env_var, '').strip()
     if direct:
@@ -105,7 +125,7 @@ class VoiceConfig:
             alsa_capture_device=os.environ.get('TRACKMATE_ALSA_CAPTURE', 'plughw:2,0').strip(),
             alsa_playback_device=os.environ.get('TRACKMATE_ALSA_PLAYBACK', 'plughw:2,0').strip(),
             wonderecho_port=os.environ.get('TRACKMATE_WONDERECHO_PORT', '/dev/wonderecho').strip(),
-            wonderecho_baud=int(os.environ.get('TRACKMATE_WONDERECHO_BAUD', '115200')),
+            wonderecho_baud=_env_int('TRACKMATE_WONDERECHO_BAUD', 115200),
             kws_model_dir=os.environ.get(
                 'TRACKMATE_KWS_MODEL_DIR',
                 '/home/pi/trackmate-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01',
@@ -118,8 +138,8 @@ class VoiceConfig:
                 'TRACKMATE_ASR_MODEL_DIR',
                 '/home/pi/trackmate-voice/models/sherpa-onnx-moonshine-base-en-int8',
             ).strip(),
-            vad_threshold=float(os.environ.get('TRACKMATE_VAD_THRESHOLD', '0.25')),
-            vad_min_silence_sec=float(os.environ.get('TRACKMATE_VAD_MIN_SILENCE_SEC', '0.35')),
+            vad_threshold=_env_float('TRACKMATE_VAD_THRESHOLD', 0.25),
+            vad_min_silence_sec=_env_float('TRACKMATE_VAD_MIN_SILENCE_SEC', 0.35),
             vad_log_transcripts=os.environ.get('TRACKMATE_VAD_LOG_TRANSCRIPTS', '').lower()
             in ('1', 'true', 'yes'),
             wake_words=tuple(
@@ -130,19 +150,16 @@ class VoiceConfig:
                 ).split(',')
                 if w.strip()
             ),
-            kws_score=float(os.environ.get('TRACKMATE_KWS_SCORE', '2.0')),
-            kws_threshold=float(os.environ.get('TRACKMATE_KWS_THRESHOLD', '0.15')),
-            idle_timeout_sec=float(os.environ.get('TRACKMATE_VOICE_IDLE_SEC', '45')),
-            live_silence_duration_ms=int(os.environ.get('TRACKMATE_LIVE_SILENCE_MS', '1800')),
-            echo_tail_ms=int(os.environ.get('TRACKMATE_ECHO_TAIL_MS', '400')),
+            kws_score=_env_float('TRACKMATE_KWS_SCORE', 2.0),
+            kws_threshold=_env_float('TRACKMATE_KWS_THRESHOLD', 0.15),
+            idle_timeout_sec=_env_float('TRACKMATE_VOICE_IDLE_SEC', 45.0),
+            live_silence_duration_ms=_env_int('TRACKMATE_LIVE_SILENCE_MS', 1800),
+            echo_tail_ms=_env_int('TRACKMATE_ECHO_TAIL_MS', 400),
             full_duplex=os.environ.get('TRACKMATE_FULL_DUPLEX', '').lower() in ('1', 'true', 'yes'),
-            speaker_volume_pct=int(os.environ.get('TRACKMATE_SPEAKER_VOLUME', '80')),
+            speaker_volume_pct=max(0, min(100, _env_int('TRACKMATE_SPEAKER_VOLUME', 80))),
             default_location=os.environ.get('TRACKMATE_DEFAULT_LOCATION', '').strip(),
             enable_google_search=os.environ.get('TRACKMATE_ENABLE_GOOGLE_SEARCH', '').lower()
             in ('1', 'true', 'yes'),
-            chess_default_elo=max(
-                400,
-                min(2850, int(os.environ.get('TRACKMATE_CHESS_ELO', '1400').strip() or '1400')),
-            ),
+            chess_default_elo=max(400, min(2850, _env_int('TRACKMATE_CHESS_ELO', 1400))),
             stockfish_path=os.environ.get('TRACKMATE_STOCKFISH_PATH', '').strip(),
         )

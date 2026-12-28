@@ -27,13 +27,14 @@ HIGH_VOLTAGE_FLOAT_MV = 8200
 MIN_MOTION_BATTERY_PCT = 16
 
 SHOW_CATALOG: list[dict[str, Any]] = [
-    {'id': 'christmas', 'name': 'Christmas', 'supports_dance': True, 'summary': 'Jingle Bells melody with red, green, and gold lights'},
+    {'id': 'christmas', 'name': 'Christmas', 'supports_dance': True, 'summary': 'Full Jingle Bells melody with red, green, and gold lights'},
+    {'id': 'birthday', 'name': 'Birthday', 'supports_dance': True, 'summary': 'Happy Birthday melody with rainbow candle lights'},
     {'id': 'police', 'name': 'Police', 'supports_dance': False, 'summary': 'Red and blue emergency strobe lights with siren'},
     {'id': 'radar', 'name': 'Radar', 'supports_dance': False, 'summary': 'Interactive LiDAR kids proximity force-field'},
     {'id': 'fireworks', 'name': 'Fireworks', 'supports_dance': True, 'summary': 'Rising launch glow, white bursts, and crackling neon sparks'},
     {'id': 'redlight', 'name': 'Red Light Green Light', 'supports_dance': False, 'summary': 'Interactive freeze game using LiDAR movement detection'},
-    {'id': 'rainbow', 'name': 'Rainbow', 'supports_dance': True, 'summary': 'Smooth flowing rainbow color chase'},
-    {'id': 'disco', 'name': 'Disco', 'supports_dance': True, 'summary': 'Fast neon party strobes with arcade beats'},
+    {'id': 'rainbow', 'name': 'Rainbow', 'supports_dance': True, 'summary': 'Smooth flowing rainbow color chase with Twinkle Twinkle'},
+    {'id': 'disco', 'name': 'Disco', 'supports_dance': True, 'summary': 'Fast neon party strobes with Ode to Joy'},
     {'id': 'breathing', 'name': 'Breathing', 'supports_dance': False, 'summary': 'Calm slow ambient breathing glow'},
     {'id': 'morse', 'name': 'Morse', 'supports_dance': False, 'summary': 'Flashes a custom word or SOS in Morse code'},
 ]
@@ -47,6 +48,12 @@ _SHOW_ALIASES: dict[str, str] = {
     'jingle bells': 'christmas',
     'holiday': 'christmas',
     'festive': 'christmas',
+    'birthday': 'birthday',
+    'happy birthday': 'birthday',
+    'birthday song': 'birthday',
+    'twinkle': 'rainbow',
+    'twinkle twinkle': 'rainbow',
+    'ode to joy': 'disco',
     'police': 'police',
     'police lights': 'police',
     'police strobe': 'police',
@@ -120,11 +127,24 @@ class ShowManager:
         show_bin: str = DEFAULT_SHOW_BIN,
         popen_fn: Callable[..., Any] | None = None,
         run_fn: Callable[..., Any] | None = None,
+        prefer_bridge: bool | None = None,
     ) -> None:
         self.bridge = bridge
         self.show_bin = show_bin
         self._popen = popen_fn or subprocess.Popen
         self._run = run_fn or subprocess.run
+        # Prefer the unified bridge /api/show/* runner in production so shows appear
+        # in the mobile app's running-show banner and log to SQLite memory. Keep the
+        # subprocess path when tests inject custom popen_fn/run_fn.
+        if prefer_bridge is None:
+            self._prefer_bridge = (
+                popen_fn is None
+                and run_fn is None
+                and hasattr(bridge, 'start_show')
+                and hasattr(bridge, 'stop_show')
+            )
+        else:
+            self._prefer_bridge = bool(prefer_bridge)
         self._lock = threading.Lock()
         self._proc: Any | None = None
         self._active_show: str | None = None
@@ -177,6 +197,19 @@ class ShowManager:
         with self._lock:
             was_running, exited_cleanly = self._terminate_active_locked()
 
+        if self._prefer_bridge and hasattr(self.bridge, 'stop_show'):
+            try:
+                res = self.bridge.stop_show()
+                if isinstance(res, dict) and res.get('ok'):
+                    stopped = bool(res.get('stopped')) or was_running
+                    return {
+                        'ok': True,
+                        'was_running': stopped,
+                        'message': 'Stopped the show and turned lights off.' if stopped else 'Lights are off.',
+                    }
+            except Exception as exc:
+                log.warning('[SHOW] Bridge stop_show failed, falling back to CLI: %s', exc)
+
         # show_runner.py turns LEDs off automatically on SIGTERM; only spawn the
         # slower fallback `trackmate-show off` when no show was running (stray LEDs)
         # or if the runner did not exit cleanly.
@@ -219,13 +252,45 @@ class ShowManager:
         if canonical == 'off':
             return self.stop_show(turn_off_leds=True)
 
+        spec = _SHOW_BY_ID[canonical]
+
+        # Unified bridge /api/show/start path (shares state with mobile app & SQLite memory)
+        if self._prefer_bridge and hasattr(self.bridge, 'start_show'):
+            try:
+                res = self.bridge.start_show(
+                    canonical,
+                    dance=bool(dance and spec['supports_dance']),
+                    tune=not quiet,
+                    unplugged_confirmed=unplugged_confirmed,
+                )
+                if isinstance(res, dict) and res.get('ok'):
+                    with self._lock:
+                        self._active_show = canonical
+                    return {
+                        'ok': True,
+                        'show': canonical,
+                        'name': spec['name'],
+                        'dance': bool(res.get('dance', False)),
+                        'quiet': bool(quiet),
+                        'message': str(res.get('message') or f'Started {spec["name"]}!'),
+                    }
+                if isinstance(res, dict) and res.get('http_status') in (403, 409):
+                    # Preserve safety/charger/clearance refusal rather than bypassing via CLI
+                    return {
+                        'ok': False,
+                        'show': canonical,
+                        'blocked_reason': res.get('blocked_reason'),
+                        'can_confirm_unplugged': bool(res.get('can_confirm_unplugged', False)),
+                        'error': str(res.get('error') or 'Show blocked by safety guard'),
+                    }
+            except Exception as exc:
+                log.warning('[SHOW] Bridge start_show failed, falling back to CLI: %s', exc)
+
         if not os.path.exists(self.show_bin):
             return {
                 'ok': False,
                 'error': f'Show runner not installed at {self.show_bin}.',
             }
-
-        spec = _SHOW_BY_ID[canonical]
         allow_dance = False
         motion_note = ''
 

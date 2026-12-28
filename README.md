@@ -40,13 +40,17 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
 | `stop_robot` | Immediate E-STOP via `POST :8090/api/stop` (also stops any active light show) |
 | `find_me` | Triggers LiDAR scan-match localization (`POST :8090/api/localize`) |
 | `look_around` | Grabs a single JPEG from `:8080/snapshot?topic=/ascamera/camera_publisher/rgb0/image` and injects it into the live session's video input on demand (zero continuous video token cost) |
-| `list_shows` / `start_show` / `stop_show` | Controls TrackMate's onboard RGB lights, buzzer & interactive LiDAR games (`trackmate-show`: `christmas`, `police`, `radar`, `fireworks`, `redlight`, `rainbow`, `disco`, `breathing`, `morse`) — lights-only safe default, `8200 mV` float-rail lock, fast spoken stop (`BLOCKING`) |
+| `list_shows` / `start_show` / `stop_show` | Controls TrackMate's onboard RGB lights, public-domain buzzer tunes & interactive LiDAR games (`christmas`, `birthday`, `police`, `radar`, `fireworks`, `redlight`, `rainbow`, `disco`, `breathing`, `morse`) via unified bridge `/api/show/*` (with `trackmate-show` CLI fallback) — lights-only safe default, `8200 mV` float-rail lock, `0.50 m` dance clearance guard, quiet hours `22:00–07:00 SGT`, fast spoken stop (`BLOCKING`) |
 | `get_weather` / `get_news(topic?, offset?)` / `get_time` | Live Open-Meteo weather, paginated Google News RSS headlines (`offset` for next stories), and local clock (`BLOCKING`) |
 | `set_timer` / `list_timers` / `cancel_timer` | Local countdown timers that ring on TrackMate's speaker (`BLOCKING`, persists across standby) |
 | `start_pte_drill` / `next_pte_item` / `retry_pte_item` / `evaluate_repeat_sentence` / `stop_pte_drill` | Practice-only PTE speaking drills (Repeat Sentence with deterministic dual-ear Moonshine/Gemini reconciliation + retry/go-back, Read Aloud, Describe Image with 25 s prep / 40 s speak cues, `BLOCKING`, strictly score-free) |
 | `start_chess` / `make_chess_move` / `undo_chess_move` / `chess_status` / `end_chess` | Deterministic offline `python-chess` arbitrator for physical-board voice games (`BLOCKING`, validates legality/endings, logs PGN on game end) |
 | `start_chess_opponent` / `confirm_chess_move` / `adjust_chess_rating` / `chess_hint` / `chess_review` | Local offline Stockfish chess opponent (`BLOCKING`, configurable Elo, dictate-then-wait physical board sync, separate full-strength hint & post-game blunder review) |
 | `end_conversation` | Cleanly closes the live session after saying goodbye |
+
+### Session Memory Digest & Event Logging
+- On wake/session start, TrackMate fetches `GET :8090/api/memory/recent` (authenticated with the master bridge token) and injects a concise `<= 300`-character digest (last room, last nav failure, battery trend) into Gemini's system context — failing silently if the bridge is unreachable.
+- Major voice commands (`go_to_room`, `stop_robot`, `find_me`) and completed chess games log lightweight `voice_command` / `chess_result` notes to `POST :8090/api/memory/note` (fail-silent, never blocks replies).
 
 ---
 
