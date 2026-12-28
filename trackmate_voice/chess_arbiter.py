@@ -565,14 +565,23 @@ class ChessArbiterManager:
             eng_move, meta = self.engine.choose_move(self.board, elo=self.elo)
         except EngineUnavailableError as exc:
             log.error('[CHESS] Stockfish failed mid-game: %s', exc)
+            # Roll back the human move if the board is stranded on the engine's turn
+            rolled_back = False
+            if self.board.turn == self.engine_color and len(self.board.move_stack) > 0:
+                self.board.pop()
+                rolled_back = True
             return {
                 'ok': False,
-                'accepted': True,
+                'accepted': False,
+                'rolled_back': rolled_back,
                 'engine_unavailable': True,
                 'error': str(exc),
                 'announcement': (
-                    f'{prefix}. ' if prefix else ''
-                ) + 'Stockfish stopped responding, so I cannot make a reply right now. Arbitrator mode still works.',
+                    'Stockfish stopped responding, so I rolled back your last move — '
+                    'you can try again or switch to arbitrator mode.'
+                    if rolled_back
+                    else 'Stockfish stopped responding, so I cannot make a reply right now. Arbitrator mode still works.'
+                ),
             }
 
         dictation = describe_move_dictation(self.board, eng_move)
@@ -1619,8 +1628,17 @@ class ChessArbiterManager:
             if self.mode == 'opponent':
                 try:
                     verdict = self.engine.evaluate_draw_offer(self.board, self.engine_color)
-                except EngineUnavailableError:
-                    verdict = {'accept': True, 'eval_cp': 0}
+                except EngineUnavailableError as exc:
+                    log.error('[CHESS] Stockfish draw evaluation failed: %s', exc)
+                    return {
+                        'ok': False,
+                        'active': True,
+                        'draw_accepted': False,
+                        'game_over': False,
+                        'engine_unavailable': True,
+                        'error': str(exc),
+                        'announcement': 'Stockfish could not evaluate your draw offer right now, so the game continues.',
+                    }
                 if not verdict['accept']:
                     return {
                         'ok': True,

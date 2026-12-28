@@ -694,6 +694,13 @@ class PteDrillManager:
 
         if drill == 'read_aloud':
             self.current_item = {'round': self.round_num}
+            self.history.append(
+                {
+                    'round': self.round_num,
+                    'drill_type': 'read_aloud',
+                    'item': dict(self.current_item),
+                }
+            )
             log.info('[PTE] Read Aloud round %d', self.round_num)
             return {
                 'ok': True,
@@ -815,6 +822,24 @@ class PteDrillManager:
                 disclaimer_needed=False,
                 is_retry=True,
             )
+
+        if drill == 'read_aloud':
+            log.info('[PTE] Retrying Read Aloud round %d (which=%r)', round_num, which)
+            return {
+                'ok': True,
+                'active': True,
+                'drill_type': 'read_aloud',
+                'round': round_num,
+                'is_retry': True,
+                'portal_disclaimer_needed': False,
+                'portal_disclaimer': '',
+                'no_scoring_rule': NO_SCORING_RULE,
+                'instructions': (
+                    'Let John retry reading his Read Aloud sentence from the portal or app whenever he is ready, '
+                    'then listen silently and comment briefly ONLY on clarity, pacing, phrasing, and clear mispronunciations. '
+                    + NO_SCORING_RULE
+                ),
+            }
 
         # Describe Image retry
         self._schedule_describe_timer(round_num)

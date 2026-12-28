@@ -569,9 +569,13 @@ class ToolDispatcher:
                 )
             return res
         if name == 'stop_robot':
-            if self.show_manager.active_show:
-                await asyncio.to_thread(self.show_manager.stop_show, turn_off_leds=True)
+            # Immediate hardware E-STOP FIRST (never delayed by show cleanup)
             res = await asyncio.to_thread(self.bridge.stop_robot)
+            if self.show_manager.active_show:
+                try:
+                    await asyncio.to_thread(self.show_manager.stop_show, turn_off_leds=True)
+                except Exception:
+                    pass
             if isinstance(res, dict) and res.get('ok'):
                 await asyncio.to_thread(
                     self._log_memory_note_best_effort,

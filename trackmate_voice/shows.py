@@ -24,7 +24,7 @@ log = logging.getLogger('trackmate-voice.shows')
 
 DEFAULT_SHOW_BIN = '/usr/local/bin/trackmate-show'
 HIGH_VOLTAGE_FLOAT_MV = 8200
-MIN_MOTION_BATTERY_PCT = 16
+MIN_MOTION_BATTERY_PCT = 20
 
 SHOW_CATALOG: list[dict[str, Any]] = [
     {'id': 'christmas', 'name': 'Christmas', 'supports_dance': True, 'summary': 'Full Jingle Bells melody with red, green, and gold lights'},
@@ -274,16 +274,29 @@ class ShowManager:
                         'quiet': bool(quiet),
                         'message': str(res.get('message') or f'Started {spec["name"]}!'),
                     }
-                if isinstance(res, dict) and res.get('http_status') in (403, 409):
-                    # Preserve safety/charger/clearance refusal rather than bypassing via CLI
+                if isinstance(res, dict):
+                    err_txt = str(res.get('error') or '')
+                    is_legacy_or_down = (
+                        res.get('http_status') == 404
+                        or err_txt.startswith('Bridge unreachable:')
+                    )
+                    # Treat ANY explicit bridge refusal as final; never fall through to CLI --dance
+                    if not is_legacy_or_down or dance:
+                        return {
+                            'ok': False,
+                            'show': canonical,
+                            'blocked_reason': res.get('blocked_reason') or ('bridge_unavailable' if is_legacy_or_down else 'bridge_refused'),
+                            'can_confirm_unplugged': bool(res.get('can_confirm_unplugged', False)),
+                            'error': err_txt or 'Show blocked by safety guard',
+                        }
+            except Exception as exc:
+                if dance:
                     return {
                         'ok': False,
                         'show': canonical,
-                        'blocked_reason': res.get('blocked_reason'),
-                        'can_confirm_unplugged': bool(res.get('can_confirm_unplugged', False)),
-                        'error': str(res.get('error') or 'Show blocked by safety guard'),
+                        'blocked_reason': 'bridge_unavailable',
+                        'error': f'Cannot verify dance safety (bridge error: {exc})',
                     }
-            except Exception as exc:
                 log.warning('[SHOW] Bridge start_show failed, falling back to CLI: %s', exc)
 
         if not os.path.exists(self.show_bin):

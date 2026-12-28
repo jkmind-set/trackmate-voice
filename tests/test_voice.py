@@ -1773,6 +1773,117 @@ class VoiceUnitTests(unittest.TestCase):
             else:
                 os.environ['TRACKMATE_SPEAKER_VOLUME'] = old_vol
 
+    def test_audit_regressions_estop_order_show_refusal_chess_and_pte(self):
+        import chess
+        from trackmate_voice.chess_engine import EngineUnavailableError
+        from trackmate_voice.shows import MIN_MOTION_BATTERY_PCT, ShowManager
+
+        # 1. E-STOP calls bridge.stop_robot() BEFORE show_manager.stop_show()
+        call_order = []
+
+        class _OrderBridge:
+            def stop_robot(self):
+                call_order.append('stop_robot')
+                return {'ok': True}
+
+        class _OrderShowMgr:
+            active_show = 'christmas'
+
+            def stop_show(self, *, turn_off_leds=True):
+                call_order.append('stop_show')
+                return {'ok': True}
+
+        disp = ToolDispatcher(_OrderBridge(), show_manager=_OrderShowMgr())
+        asyncio.run(disp.execute('stop_robot', {}))
+        self.assertEqual(call_order, ['stop_robot', 'stop_show'])
+
+        # 2. Any bridge show refusal is final (never falls through to CLI --dance) + 20% battery threshold
+        self.assertEqual(MIN_MOTION_BATTERY_PCT, 20)
+        cli_launched = []
+
+        class _RefusingBridge:
+            def start_show(self, name, *, dance=False, tune=None, unplugged_confirmed=False):
+                return {'ok': False, 'error': 'Obstacle too close on left (0.35 m < 0.50 m)'}
+
+            def stop_show(self):
+                return {'ok': True}
+
+        mgr = ShowManager(
+            _RefusingBridge(),
+            show_bin='/bin/true',
+            popen_fn=lambda cmd, **kw: cli_launched.append(cmd),
+            prefer_bridge=True,
+        )
+        refused = mgr.start_show('christmas', dance=True)
+        self.assertFalse(refused['ok'])
+        self.assertEqual(cli_launched, [])
+
+        # 3 & 5. Stockfish failure rolls back human move (not stranded) and refuses failed draw eval
+        class _FailingEngine:
+            uci_elo_floor = 1350
+
+            def __init__(self):
+                self.fail_next = False
+                self.fail_draw = False
+
+            def start(self):
+                pass
+
+            def ensure_available(self):
+                return {'uci_elo_min': 1350, 'uci_elo_max': 2850}
+
+            def close(self):
+                pass
+
+            def describe_strength(self, elo):
+                return (elo, False, 'exact')
+
+            def choose_move(self, board, elo=1400):
+                if self.fail_next:
+                    raise EngineUnavailableError('simulated stockfish crash')
+                mv = next(iter(board.legal_moves))
+                return mv, {'elo': elo}
+
+            def evaluate_draw_offer(self, board, engine_color):
+                if self.fail_draw:
+                    raise EngineUnavailableError('draw eval failed')
+                return {'accept': False, 'eval_cp': 100}
+
+        eng = _FailingEngine()
+        arb = ChessArbiterManager(engine=eng)
+        arb.start_opponent_game(human_color='white', elo=1400)
+
+        # Mid-game Stockfish failure rolls back human move so White can move again
+        eng.fail_next = True
+        r_fail = arb.make_move('e4')
+        self.assertFalse(r_fail['ok'])
+        self.assertTrue(r_fail['rolled_back'])
+        self.assertEqual(arb.board.turn, chess.WHITE)
+        self.assertEqual(len(arb.board.move_stack), 0)
+
+        # Recovery: once engine responds again, human can play e4 without being stranded
+        eng.fail_next = False
+        r_ok = arb.make_move('e4')
+        self.assertTrue(r_ok['ok'])
+        self.assertTrue(r_ok['pending_engine_confirmation'])
+
+        # Failed draw evaluation does NOT accept draw or end game
+        eng.fail_draw = True
+        r_draw = arb.end_game(action='draw')
+        self.assertFalse(r_draw['ok'])
+        self.assertFalse(r_draw['draw_accepted'])
+        self.assertFalse(arb.game_over)
+
+        # 4. PTE retry during Read Aloud stays in Read Aloud (does not replay Repeat Sentence)
+        pte = PteDrillManager()
+        pte.start_drill('repeat_sentence')
+        ra = pte.next_item(drill='read_aloud')
+        self.assertEqual(ra['drill_type'], 'read_aloud')
+        retried = pte.retry_item('current')
+        self.assertTrue(retried['ok'])
+        self.assertEqual(retried['drill_type'], 'read_aloud')
+        self.assertTrue(retried.get('is_retry'))
+
 
 if __name__ == '__main__':
     unittest.main()
