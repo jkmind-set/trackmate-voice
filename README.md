@@ -23,10 +23,10 @@ Say **"Hello Mate"** or **"Hello TrackMate"** to wake TrackMate offline (zero id
                                      find_me, look_around, end_conversation)
 ```
 
-### Why Host-Side on Pi 5 (Outside Docker, Separate from Future Jetson)?
+### Why Host-Side on Pi 5 (Outside Docker, Separate from Jetson)?
 - **Pi 5 remains the overall boss** for Nav2, LiDAR, drive STM32, safety guards/veto (no arm motion while driving), battery, voice, and chess; direct Pi 5 ALSA `/dev/snd` and WonderEchoPro serial access avoids Docker audio complexity.
 - Runs in a clean Python 3.11 `.venv` using native `arecord`/`aplay` subprocess streaming (no `pyaudio`/`portaudio` C builds).
-- Completely isolated from Nav2/ROS 2 and from the **Jetson Orin Nano Super** vision + future arm-motion coprocessor (`trackmate-jetson`, L4T R39.2.2 / **ROS 2 Jazzy native**, dedicated 1 Gbps Ethernet `Pi 5 ↔ Jetson`, Aurora 930 USB 3 → Jetson) — a cloud WebSocket drop or Jetson crash can never affect robot navigation, driving safety, voice, or offline chess.
+- Completely isolated from Nav2/ROS 2 and from the live **Jetson Orin Nano Super** vision + arm-motion coprocessor (`trackmate-jetson`, L4T R39.2.2 / **ROS 2 Jazzy native**, dedicated 1 Gbps Ethernet `Pi 5 ↔ Jetson`, Aurora 930 USB 3 → Jetson) — a cloud WebSocket drop or Jetson reboot can never affect robot navigation, driving safety, voice, or offline chess.
 
 ---
 
@@ -97,7 +97,7 @@ Play solo against TrackMate on your physical board while Arbitrator mode (John v
   - **"Give me a hint"** runs a **separate** short-lived full-strength Stockfish instance (so opponent strength is never contaminated) and gives one labelled hint + short reason. No unsolicited hints or eval commentary during play.
   - **"I offer a draw"** lets Stockfish evaluate and accept or decline; after checkmate/resign/draw, say yes when offered a **short blunder review** (top 2–3 turning points) and the clean PGN logs to `journalctl`.
 
-### Roadmap Note — Future Camera Board Vision & Jetson Vision Coprocessor (Not Built Yet)
+### Roadmap Note — Future Camera Board Vision & Onboard Arm Integration (Not Built Yet)
 
 In TrackMate's dual-compute architecture (see `docs/HARDWARE.md` in `trackmate-ros2`), the **Jetson Orin Nano Super** (`trackmate-jetson`, L4T R39.2.2 / **ROS 2 Jazzy native**) owns Aurora 930 Pro vision + robotic arm motion (**MoveIt / vision-guided grasping** for the ordered **Yahboom DOFBOT SE Standard Kit**, not yet delivered/installed; **arm STM32** is muscle only via **serial to Jetson**) over dedicated 1 Gbps Ethernet ROS 2 (`Pi 5 ↔ Jetson`). The arm mounts **on TrackMate** (never desk-mounted) on the top plate of the stacked-plate rebuild with **Aurora 930 Pro eye-in-hand on top above the gripper**. **Pi 5** remains overall boss for Nav2, LiDAR, safety/veto (**no arm motion while driving**), battery, voice, and chess, so a Jetson crash only stops vision and arm motion. For physical chess board play (`< 30 cm` grasp radius), TrackMate drives to reposition between moves while the arm stays stationary.
 
@@ -164,7 +164,7 @@ python3 -m unittest discover -s tests -v
 
 - **No secrets in Git**: `GEMINI_API_KEY` and `TRACKMATE_API_TOKEN` are loaded from `0600` files in `/etc/trackmate/` and never logged.
 - **English-only & background-speech discipline**: `SYSTEM_INSTRUCTION`, `SpeechConfig.language_code` (`en-US`), and `AudioTranscriptionConfig.language_codes` (`en-SG,en-US`) strictly pin replies to English with no exceptions and instruct TrackMate to ignore side conversations not addressed to him.
-- **Charging drive guard**: `go_to_room` checks `GET :8090/api/status` first and **refuses to move** whenever `charging: true`, preventing TrackMate from driving off with his charging cable attached.
-- **In-earshot trust boundary**: WonderEchoPro's wake word ("Hello Hiwonder") is the only trigger — there is no speaker-ID / voiceprint verification, so anyone within earshot (family, guests, or a TV saying the wake phrase) can issue voice commands. Stop or disable `trackmate-voice.service` if you ever want voice control off.
+- **Charging & stunt safety guards**: `go_to_room` and dance shows check `GET :8090/api/status` fail-closed and refuse motion whenever `charging: true` (including the `8200 mV` float-rail lock, requiring explicit unplug confirmation for freshly unplugged full packs); dance shows additionally enforce Nav2/joystick idle, battery `>= 20%`, and `>= 0.50 m` all-sector LiDAR clearance, while buzzer tunes respect quiet hours (`22:00–07:00 SGT`).
+- **In-earshot trust boundary**: Local wake-word detection (**Silero VAD + Moonshine Base EN ASR** for *"Hello Mate"* / *"Hello TrackMate"*, plus optional WonderEchoPro hardware trigger) has no speaker-ID / voiceprint verification, so anyone within earshot can issue voice commands. Stop or disable `trackmate-voice.service` if you ever want voice control off.
 - **Session cost & timeout guard**: Idle sessions automatically close after `45 s` (well below Gemini Live's `120 s` inactivity timeout) and reopen only on wake word.
 - **Echo protection**: Half-duplex echo gating mutes outbound mic audio while TrackMate is speaking (`+400 ms` tail) so the speaker doesn't self-interrupt Gemini.
